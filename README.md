@@ -17,6 +17,7 @@ Excel report has Summary, Exceptions, All checks and Legend sheets.
 | N | Agreed to note | Figure on the statement agrees to the note |
 | NR | Note reference | Referenced note exists and its title matches the line caption |
 | IR | Inter-note reference | Note or sub-note referred to ("as detailed in note 7.1", "5.1" in a note) exists |
+| S | Agreed between statements | Same figure agrees on two statements: cash flow and comprehensive income lines to the P&L, closing cash to the balance sheet |
 | PY | Agreed to prior year | Comparative agrees to last year's financial statements (needs last year's PDF) |
 | D | Date | Statement headings, notes headings and the current-period column heading agree to the reporting date |
 | R | Auditor's report | Report refers to the reporting date and is dated on or after the date the statements were authorised |
@@ -42,11 +43,11 @@ The arithmetic is plain code, with no AI, so every check is exact (tolerance of 
 
 ## Test results
 **Fauji Fertilizer half-yearly report, June 2026 (51 pages, company and consolidated):**
-1,179 checks, 1,167 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
+1,199 checks, 0 exceptions, 12 to review (20 of 20 figures agree between statements). The review items are notes 6 and 11
 (narrative, no table to tie to) and a "Total interest earned" line in the Shariah note that is not a total.
 
 **Mari Energies half-yearly report, Dec 2025 (66 pages, 20 of them scanned):**
-974 checks, 931 agree, 21 exceptions, 22 to review. The consolidated statements (text) tie out with no
+988 checks, 21 exceptions, 22 to review (14 of 14 agree between statements). The consolidated statements (text) tie out with no
 false exceptions; the 20 exceptions are on the scanned company-only pages, mostly OCR misreads to confirm.
 
 **Northstar Components (fictional UK group, FY2025, with FY2024 as prior year):** a test file with
@@ -54,7 +55,7 @@ deliberate errors and a different layout (numbered sections, left-aligned figure
 statements). All planted errors are caught: cash generated from operations (both years), net increase in
 cash, 2024 closing cash, intangibles note (695 vs 630) and its tie to the balance sheet (610), lease note
 (960 vs 940) and its tie to the balance sheet, and the comparatives that differ from the FY2024 file.
-Where statements carry no note numbers, note tables are tied to statement lines by caption.
+Result with prior year: 217 checks, 166 agree, 51 exceptions, all of them planted. Where statements carry no note numbers, note tables are tied to statement lines by caption.
 
 **Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures
 (a balance sheet line, a P&L subtotal, a note movement, a cash flow line, a face-to-note difference,

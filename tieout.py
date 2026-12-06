@@ -633,6 +633,10 @@ def balance_check(lines, results):
                 results.append(Result("Balance", f"{scope} - financial position", "Net assets vs total equity",
                                       col_name(k), shown, v, ok, pg, box,
                                       "" if ok else "Equity does not agree to net assets"))
+                if ok:
+                    for l in parts:
+                        results.append(Result("Footed", f"{scope} - financial position", l.label, col_name(k),
+                                              l.values[k], l.values[k], True, l.page, l.boxes[k]))
             continue
         if not ta or not tel:
             continue
@@ -1114,6 +1118,60 @@ def caption_ties(lines, results):
                                       "" if ok else together + f"does not agree to note {n} ({title}) total of {fmt(v)}"))
 
 
+LINK_RE = re.compile(r"\b(profit|loss|comprehensive income|operating|cash and cash equivalents|cash at)\b", re.I)
+
+
+def statement_links(lines, results):
+    """The same figure shown on two primary statements must agree, e.g. operating profit in the cash flow
+    and the income statement, profit in the P&L and in comprehensive income, closing cash in the cash flow
+    and the balance sheet."""
+    prim = [l for l in lines if l.statement not in (None, "Notes", "Statement of changes in equity")
+            and l.values and l.label]
+    # interim reports: the balance sheet comparative is the last year-end, the flows' comparative the prior
+    # period, so only the current column can be compared with the balance sheet
+    heads = " ".join(" ".join(w["text"] for w in ws) for _, rows in page_rows() for ws in rows[:12]).lower()
+    interim = bool(re.search(r"\b(six|three|nine) months?|half[- ]year|interim|quarter", heads))
+    for scope in {l.scope for l in prim}:
+        sl = [l for l in prim if l.scope == scope]
+        seen = set()
+        for a in sl:
+            if not LINK_RE.search(a.label) or a.statement != "Statement of cash flows" and \
+                    a.statement != "Statement of comprehensive income":
+                continue
+            if re.search(r"\b(at end|at the end|closing)\b", a.label, re.I) and "cash" in a.label.lower():
+                target = [b for b in sl if b.statement == "Statement of financial position"
+                          and re.match(r"cash and (cash equivalents|bank balances)", b.label, re.I)]
+                kind = "cash"
+                # the cash flow may break cash equivalents down (cash and bank, short-term investments, borrowings):
+                # then the breakdown's matching line is what agrees to the balance sheet
+                breakdown = [x for x in sl if x.statement == "Statement of cash flows" and x is not a and target
+                             and norm(x.label) == norm(target[0].label)]
+                if breakdown:
+                    a, kind = breakdown[0], "same"
+            else:
+                target = [b for b in sl if b.statement != a.statement and norm(b.label) == norm(a.label)
+                          and b.statement in ("Statement of profit or loss", "Statement of comprehensive income")]
+                kind = "same"
+            for b in target[:1]:
+                cols_ = sorted(set(a.values) & set(b.values))
+                if interim and "Statement of financial position" in (a.statement, b.statement):
+                    cols_ = cols_[:1]
+                for k in cols_:
+                    key = (a.page, a.label, k)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    ok = abs(a.values[k] - b.values[k]) <= TOL
+                    status_ = ok if (ok or kind == "same") else None
+                    msg = "" if ok else (f"Does not agree to {short(b.statement)} ({b.label})" if kind == "same" else
+                                         f"Differs from {b.label} on the financial position - check whether cash "
+                                         "equivalents include other items (e.g. overdrafts, short-term investments)")
+                    for x, y in ((a, b), (b, a)):
+                        results.append(Result("Between statements", f"{scope} - {short(x.statement)}",
+                                              f"{x.label} vs {short(y.statement)}", col_name(k), x.values[k],
+                                              y.values[k], status_, x.page, x.boxes[k], msg))
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
     results = []
@@ -1128,6 +1186,7 @@ def run(current, prior=None):
     cross_cast_soce(lines, results)
     note_ties(lines, results)
     caption_ties(lines, results)
+    statement_links(lines, results)
     check_note_references(lines, results)
     check_inter_note_refs(lines, results)
     check_note_numbering(lines, results)
@@ -1159,6 +1218,7 @@ CHECKS = [
     ("Note tie", "N", "Agreed to note", "Figure on the statement agrees to the note"),
     ("Note reference", "NR", "Note reference", "Referenced note exists and its title matches the caption"),
     ("Inter-note reference", "IR", "Inter-note reference", "Note or sub-note referred to exists"),
+    ("Between statements", "S", "Agreed between statements", "Same figure agrees on two statements (e.g. P&L and cash flow)"),
     ("Prior year", "PY", "Agreed to prior year", "Comparative agrees to last year's financial statements"),
     ("Date", "D", "Date", "Date agrees to the reporting date"),
     ("Report", "R", "Auditor's report", "Report refers to the reporting date and is dated after authorisation"),
@@ -1377,7 +1437,9 @@ def write_marked_pdf(src, results, path, source_name=None):
             for r in order:
                 if CODES[r.check] not in codes:
                     codes.append(CODES[r.check])
-            draw_mark(c, x1 + 1.5, h - bottom + 0.5, ok, "\u00b7".join(codes))
+            text_mark = all(r.check in ("Date", "Report", "Note numbering", "Inter-note reference") for r in rs_)
+            y = h - top + 0.5 if text_mark else h - bottom + 0.5     # words: just above, figures: alongside
+            draw_mark(c, (x1 - 3 if text_mark else x1 + 1.5), y, ok, "\u00b7".join(codes))
             if ok is not True:
                 c.setStrokeColor(RED if ok is False else AMBER)
                 c.setLineWidth(0.6)
