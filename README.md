@@ -1,4 +1,4 @@
-# FS Tie-out prototype v0.2
+# FS Tie-out prototype v0.4
 
 Upload a financial statements PDF and get back a tickmarked PDF plus an Excel exceptions report.
 
@@ -22,12 +22,24 @@ The arithmetic is plain code, with no AI, so every check is exact (tolerance of 
    With a prior-year file: `python tieout.py CURRENT.pdf --prior PRIOR.pdf --out output`
 4. Open the output folder for the tickmarked PDF and the Excel report.
 
+## Scanned pages and unusual layouts (v0.4)
+- Scanned (image) pages are read with OCR (Tesseract). The portal and report list which pages were OCR'd;
+  exceptions on those pages say the figure may have been misread.
+- Statements printed side by side (liabilities left, assets right) are split and read as two panels.
+- Space characters overlapping digits in some PDFs are removed, so numbers are not split.
+- In the statement of changes in equity, a sub-total column (owners' equity before non-controlling
+  interest) is recognised and cross-cast separately.
+
 ## Test results
 **Fauji Fertilizer half-yearly report, June 2026 (51 pages, company and consolidated):**
 355 checks, 343 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
 (narrative, no table to tie to) and a "Total interest earned" line in the Shariah note that is not a total.
 
-**Planted-error test** (`python test_planted_errors.py`): six errors planted in the FFC figures
+**Mari Energies half-yearly report, Dec 2025 (66 pages, 20 of them scanned):**
+314 checks, 292 agree, 20 exceptions, 2 to review. The consolidated statements (text) tie out with no
+false exceptions; the 20 exceptions are on the scanned company-only pages, mostly OCR misreads to confirm.
+
+**Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures
 (a balance sheet line, a P&L subtotal, a note movement, a cash flow line, a face-to-note difference,
 an equity row). All six are caught.
 

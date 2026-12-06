@@ -25,6 +25,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pdfplumber
+try:
+    import pypdfium2 as pdfium
+    import pytesseract
+    HAVE_OCR = True
+except ImportError:
+    HAVE_OCR = False
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from pypdf import PdfReader, PdfWriter
@@ -34,8 +40,8 @@ from reportlab.pdfgen import canvas
 VALUE_RE = re.compile(r"^\(?-?\d{1,3}(,\d{3})*(\.\d+)?\)?$|^\(?-?\d+(\.\d+)?\)?$|^-$")
 YEAR_RE = re.compile(r"^(19|20)\d{2}$")
 NOTEREF_RE = re.compile(r"^\d{1,2}(\.\d{1,2}){0,2}$")
-NOTE_HEAD_RE = re.compile(r"^(\d{1,2})\.\s+[A-Z][A-Z ,'&()/\-‘’]+")
-SUBNOTE_HEAD_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})(\.\d{1,2})?\s+[A-Za-z]")
+NOTE_HEAD_RE = re.compile(r"^(\d{1,2})[.,]\s+[A-Z][A-Z ,'&()/\-‘’]+")
+SUBNOTE_HEAD_RE = re.compile(r"^(\d{1,2})[.,](\d{1,2})(\.\d{1,2})?\.?\s+[A-Za-z]")
 TOTAL_WORDS = ("total", "net ", "profit ", "loss ", "profit for", "loss for", "gross ", "closing ",
                "cash and cash equivalents at end")
 SKIP_WORDS = {"rupees", "(rupees", "‘000)", "'000)", "’000)", "note", "rs", "(rs"}
@@ -74,6 +80,7 @@ class Line:
     boxes: dict = field(default_factory=dict)    # column key -> bbox
     note_no: int | None = None                   # note this line sits in (notes section)
     new_section: bool = False                    # note / sub-note heading starts a fresh section
+    ocr: bool = False                            # read from a scanned image
 
     @property
     def is_total(self):
@@ -111,13 +118,19 @@ class Result:
 
 # ------------------------------------------------------------------ reading the PDF
 
-def group_rows(words, tol=3.0):
+def group_rows(words, tol=None):
+    """Group words into rows. Scanned (OCR) words are grouped by their vertical centre, which is steadier."""
+    if not words:
+        return []
+    ocr = words[0].get("fontname") == "OCR"
+    tol = tol or (4.0 if ocr else 3.0)
+    key = (lambda w: (w["top"] + w["bottom"]) / 2) if ocr else (lambda w: w["top"])
     rows = []
-    for w in sorted(words, key=lambda w: (w["top"], w["x0"])):
-        if rows and abs(w["top"] - rows[-1][0]) <= tol:
+    for w in sorted(words, key=lambda w: (key(w), w["x0"])):
+        if rows and abs(key(w) - rows[-1][0]) <= tol:
             rows[-1][1].append(w)
         else:
-            rows.append([w["top"], [w]])
+            rows.append([key(w), [w]])
     return [sorted(r[1], key=lambda w: w["x0"]) for r in rows]
 
 
@@ -127,6 +140,98 @@ def is_value_token(t):
 
 def has_letters(t):
     return bool(re.search(r"[A-Za-z]", t)) and t.lower() not in SKIP_WORDS
+
+
+
+OCR_DPI = 300
+
+
+def clean_token(t):
+    t = t.strip("|—–_[]{}")
+    if re.fullmatch(r"\(?-?\d{1,3}(\.\d{3})+\)?", t):          # OCR reads thousand commas as dots
+        t = t.replace(".", ",")
+    return t
+
+
+def ocr_page(doc, pno):
+    """Read a scanned page with Tesseract; return words in PDF points, like pdfplumber's."""
+    page = doc[pno]
+    l, b, r, t = page.get_mediabox()
+    page.set_cropbox(l, b, r, t)                                # read the whole page, not just the visible crop
+    img = page.render(scale=OCR_DPI / 72).to_pil().convert("L")
+    d = pytesseract.image_to_data(img, config="--psm 6", output_type=pytesseract.Output.DICT)
+    k = 72 / OCR_DPI
+    words = []
+    for i, txt in enumerate(d["text"]):
+        txt = clean_token(txt or "")
+        if not txt or float(d["conf"][i]) < 30:
+            continue
+        x0, y0 = d["left"][i] * k, d["top"][i] * k
+        words.append({"text": txt, "x0": x0, "x1": x0 + d["width"][i] * k, "top": y0,
+                      "bottom": y0 + d["height"][i] * k, "fontname": "OCR", "upright": True})
+    return words
+
+
+def without_overlapping_spaces(page):
+    """Some PDFs place a space character on top of digits (\"9 79,515\"); drop spaces that overlap a character."""
+    chars = [c for c in page.chars if c["text"] != " "]
+    by_row = {}
+    for c in chars:
+        by_row.setdefault(round(c["top"]), []).append((c["x0"], c["x1"]))
+
+    def overlaps(sp):
+        for key in (round(sp["top"]) - 1, round(sp["top"]), round(sp["top"]) + 1):
+            for x0, x1 in by_row.get(key, ()):
+                if min(x1, sp["x1"]) - max(x0, sp["x0"]) > 0.2:
+                    return True
+        return False
+
+    return page.filter(lambda o: not (o.get("object_type") == "char" and (
+        o.get("size", 9) <= 5.2 or (o.get("text") == " " and overlaps(o)))))
+
+
+def needs_ocr(page, words):
+    area = float(page.width * page.height)
+    img = sum(max(0, min(im["x1"], page.width) - max(im["x0"], 0)) *
+              max(0, min(im["bottom"], page.height) - max(im["top"], 0)) for im in page.images)
+    return img / area > 0.3 and len(words) < 60
+
+
+def split_panels(words):
+    """Statements printed side by side (liabilities left, assets right): return [left, right] or [words]."""
+    rows = group_rows(words)
+    starts = []
+    for ws in rows:
+        seen_label, seen_value = False, False
+        for w in ws:
+            t = w["text"]
+            if not seen_value and has_letters(t) and len(t) > 2:
+                seen_label = True                      # a label on the left ...
+            elif seen_label and is_value_token(t) and len(t) >= 5:
+                seen_value = True                      # ... its figures ...
+            elif seen_value and has_letters(t) and len(t) > 2:
+                if is_value_token(ws[-1]["text"]) and len(ws[-1]["text"]) >= 5:
+                    starts.append(w["x0"])             # ... then a second label with figures at the end of the row
+                break
+    if len(starts) < 5:
+        return [words]
+    starts.sort()
+    groups = []
+    for x in starts:                                   # right-hand labels must line up with each other
+        if groups and x - groups[-1][-1] <= 12:
+            groups[-1].append(x)
+        else:
+            groups.append([x])
+    best = max(groups, key=len)
+    page_right = max(w["x1"] for w in words)
+    if len(best) < 5 or best[0] < 0.35 * page_right:
+        return [words]
+    split = best[0] - 3
+    left = [w for w in words if w["x0"] < split]
+    right = [w for w in words if w["x0"] >= split]
+    if sum(1 for w in right if is_value_token(w["text"]) and len(w["text"]) >= 5) < 5:
+        return [words]
+    return [left, right]
 
 
 def page_columns(rows):
@@ -171,12 +276,24 @@ def title_of(text):
 
 
 def read_pdf(path):
+    pages_words, ocr_pages = [], set()
     with pdfplumber.open(path) as pdf:
-        pages_words = [[w for w in p.extract_words(extra_attrs=["fontname"]) if w.get("upright", True)]
-                       for p in pdf.pages]
         heights = [float(p.height) for p in pdf.pages]
+        doc = pdfium.PdfDocument(path) if HAVE_OCR else None
+        for pno, p in enumerate(pdf.pages):
+            ws = [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
+                  if w.get("upright", True) and w.get("size", 9) > 5.2]
+            for w in ws:
+                w["text"] = clean_token(w["text"])
+            ws = [w for w in ws if w["text"]]
+            if doc is not None and needs_ocr(p, ws):
+                ws = ocr_page(doc, pno)
+                ocr_pages.add(pno)
+            pages_words.append(ws)
+    read_pdf.ocr_pages = ocr_pages
     lines, scope, statement, note_no = [], "Company", None, None
-    for pno, words in enumerate(pages_words):
+    for pno, page_words in enumerate(pages_words):
+      for words in split_panels(page_words):
         rows = group_rows(words)
         cols = page_columns(rows)
         for ws in rows[:8]:
@@ -196,6 +313,7 @@ def read_pdf(path):
             if any(k in text for k in ("Chairman", "Chief Executive", "annexed notes", "Half Yearly")):
                 continue
             ln = Line(pno, min(w["top"] for w in ws), max(w["bottom"] for w in ws), "", scope, statement)
+            ln.ocr = pno in ocr_pages
             last_alpha = max((i for i, w in enumerate(ws) if has_letters(w["text"])), default=-1)
             label_words = []
             for i, w in enumerate(ws):
@@ -210,6 +328,10 @@ def read_pdf(path):
                 if is_value_token(t) and aligned and round(near, 1) not in ln.values:
                     ln.values[round(near, 1)] = parse_num(t)
                     ln.boxes[round(near, 1)] = (w["x0"], w["top"], w["x1"], w["bottom"])
+                elif (statement == "Statement of changes in equity" and is_value_token(t) and "," in t
+                      and round(w["x1"], 1) not in ln.values):
+                    ln.values[round(w["x1"], 1)] = parse_num(t)      # a sparse column (few figures in it)
+                    ln.boxes[round(w["x1"], 1)] = (w["x0"], w["top"], w["x1"], w["bottom"])
                 elif NOTEREF_RE.match(t) and ln.note_ref is None and label_words and w["x0"] > 150:
                     ln.note_ref = t
                 else:
@@ -226,11 +348,11 @@ def read_pdf(path):
             if not ln.values and ln.label and YEAR_RE.match(ln.label.split(" ")[-1]):
                 continue  # header rows such as "June 30, 2026"
             if statement == "Notes":
-                if (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}\.$", ln.label)) and not ln.values:
-                    note_no = int(ln.label.split(".")[0])
+                if (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}[.,]$", ln.label)) and not ln.values:
+                    note_no = int(re.match(r"\d+", ln.label).group())
                     ln.new_section = True
                 elif SUBNOTE_HEAD_RE.match(ln.label) and not ln.values:
-                    note_no = int(ln.label.split(".")[0])
+                    note_no = int(re.match(r"\d+", ln.label).group())
                     ln.new_section = True
                 ln.note_no = note_no
             if ln.label or ln.values:
@@ -419,16 +541,29 @@ def balance_check(lines, results):
 
 
 def cross_cast_soce(lines, results):
+    """Each row: the last column is the total. Where a middle column is itself a sub-total
+    (e.g. equity attributable to owners, before non-controlling interest), check it too."""
     for ln in lines:
         if ln.statement != "Statement of changes in equity" or len(ln.values) < 3:
             continue
         keys = sorted(ln.values)
+        vals = [ln.values[k] for k in keys]
+        where = f"{ln.scope} - changes in equity"
+        item = ln.label or "(subtotal)"
         total_k = keys[-1]
-        s = sum(ln.values[k] for k in keys[:-1])
-        ok = abs(s - ln.values[total_k]) <= TOL
-        results.append(Result("Cross-cast", f"{ln.scope} - changes in equity", ln.label or "(subtotal)",
-                              "Total column", ln.values[total_k], s, ok, ln.page, ln.boxes[total_k],
-                              "" if ok else "Row total does not equal the sum of the columns"))
+        sub_i = None
+        for i in range(2, len(vals) - 1):              # a middle column equal to the columns before it
+            if abs(sum(vals[:i]) - vals[i]) <= TOL and vals[i] != 0:
+                sub_i = i
+        if sub_i is not None:
+            expected = vals[sub_i] + sum(vals[sub_i + 1:-1])
+            results.append(Result("Cross-cast", where, item, "Owners' total column", vals[sub_i],
+                                  sum(vals[:sub_i]), True, ln.page, ln.boxes[keys[sub_i]]))
+        else:
+            expected = sum(vals[:-1])
+        ok = abs(expected - vals[-1]) <= TOL
+        results.append(Result("Cross-cast", where, item, "Total column", vals[-1], expected, ok, ln.page,
+                              ln.boxes[total_k], "" if ok else "Row total does not equal the sum of the columns"))
 
 
 def note_ties(lines, results):
@@ -508,6 +643,10 @@ def run(current, prior=None):
     note_ties(lines, results)
     if prior:
         prior_year(lines, read_pdf(prior), results)
+    ocr = getattr(read_pdf, "ocr_pages", set())
+    for r in results:
+        if r.page in ocr and r.ok is not True:
+            r.detail = (r.detail + " " if r.detail else "") + "(scanned page - confirm the figure; OCR may have misread it)"
     results.sort(key=lambda r: (r.page, r.box[1] if r.box else 0))
     return results, lines
 
@@ -549,15 +688,17 @@ def write_excel(results, path, source):
 
     s = wb.active
     s.title = "Summary"
-    s.append(["FS tie-out report (prototype v0.2)"])
+    s.append(["FS tie-out report (prototype v0.4)"])
     s["A1"].font = Font(bold=True, size=14)
     s.append(["File checked", Path(source).name])
     s.append(["Checks run", len(results)])
     s.append(["Exceptions", sum(r.ok is False for r in results)])
     s.append(["To review manually", sum(r.ok is None for r in results)])
+    ocr = sorted(p + 1 for p in getattr(read_pdf, "ocr_pages", set()))
+    s.append(["Scanned pages read by OCR", ", ".join(map(str, ocr)) if ocr else "None"])
     s.append([])
     s.append(["Check", "Run", "Agrees", "Exceptions", "Review"])
-    for c in s[7]:
+    for c in s[8]:
         c.font = Font(bold=True)
     for name in CODES:
         rs = [r for r in results if r.check == name]

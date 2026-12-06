@@ -73,9 +73,10 @@ def run_tieout(current_file, prior_file):
         with pdfplumber.open(cur) as pdf:
             pages = len(pdf.pages)
             has_text = any((p.extract_text() or "").strip() for p in pdf.pages[:5])
-        if not has_text:
+        if not has_text and not tieout.HAVE_OCR:
             return None, pages, None, None
         results, _ = tieout.run(str(cur), str(pri) if pri else None)
+        st.session_state.ocr_pages = sorted(p + 1 for p in getattr(tieout.read_pdf, "ocr_pages", set()))
         stem = Path(current_file.name).stem
         xlsx, marked = tmp / f"{stem}_tieout_report.xlsx", tmp / f"{stem}_tickmarked.pdf"
         tieout.write_excel(results, xlsx, current_file.name)
@@ -108,7 +109,7 @@ def portal():
                 st.error(f"Could not process this file: {e}")
                 return
         if results is None:
-            st.error("This PDF has no readable text (it looks scanned). Please upload a text-based PDF.")
+            st.error("This PDF has no readable text and OCR is not available on this server.")
             return
         log_run(user, current.name, pages, results)
         st.session_state.last = dict(name=current.name, results=results, pages=pages, xlsx=xlsx, marked=marked)
@@ -126,6 +127,10 @@ def portal():
     c[1].metric("Checks run", len(rs))
     c[2].metric("Exceptions", len(exc))
     c[3].metric("To review", len(rev))
+    ocr = st.session_state.get("ocr_pages") or []
+    if ocr:
+        st.info(f"{len(ocr)} scanned page(s) were read with OCR (pages {', '.join(map(str, ocr))}). "
+                "Exceptions on these pages may be misread figures - confirm them against the PDF.")
     if not exc:
         st.success("No exceptions found. Review any amber items, then spot-check the tickmarked PDF.")
     stem = Path(last["name"]).stem

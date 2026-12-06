@@ -1,5 +1,6 @@
-import tieout, copy
-base = tieout.read_pdf('samples/FFC_HY2026.pdf')
+import sys, tieout, copy
+FFC = sys.argv[1] if len(sys.argv) > 1 else 'samples/FFC_HY2026.pdf'
+base = tieout.read_pdf(FFC)
 def mutated(path):
     ls = copy.deepcopy(base)
     for l in ls:
