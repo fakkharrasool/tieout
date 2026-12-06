@@ -43,8 +43,9 @@ def login():
         user = st.text_input("Firm login")
         pw = st.text_input("Password", type="password")
         if st.form_submit_button("Log in", type="primary"):
-            users = load_users()
-            if user in users and hmac.compare_digest(users[user], pw):
+            users = {k.strip().lower(): str(v) for k, v in load_users().items()}
+            user = user.strip().lower()
+            if user in users and hmac.compare_digest(users[user].strip(), pw.strip()):
                 st.session_state.user = user
                 st.rerun()
             st.error("Login or password not recognised.")
