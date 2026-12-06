@@ -289,6 +289,9 @@ def title_of(text, loose=False):
     """Return (scope, statement) if this line is a statement title, else None.
     loose=True also accepts titles in normal case ("2. Consolidated statement of cash flows")."""
     letters = re.sub(r"[^A-Za-z]", "", text)
+    if loose and len(text) < 90 and re.match(r"^notes to the (condensed )?(interim )?(consolidated )?"
+                                             r"(financial statements|accounts)\b", text.strip(), re.I):
+        return ("Consolidated" if "consolidated" in text.lower() else "Company"), "Notes"
     if loose and len(text) < 90 and STMT_RE.match(text.strip()):
         letters = letters.upper()
         text = text.upper()
@@ -347,7 +350,10 @@ def read_pdf(path):
         cols = page_columns(rows)
         edge = page_columns.edge
         for ws in rows[:8]:
-            t = title_of(" ".join(w["text"] for w in ws))
+            # a heading in capitals, or in normal case when it is a line on its own (not a contents entry)
+            head = " ".join(w["text"] for w in ws)
+            t = title_of(head) or (title_of(head, loose=True) if not re.search(r"\d\s*(onwards)?$", head)
+                                   and len(ws) <= 12 else None)
             if t and ws[0]["top"] < 160:
                 if t != (scope, statement):
                     scope, statement = t
@@ -414,7 +420,12 @@ def read_pdf(path):
                     and not (statement == "Notes" and re.search(r"(000|£|\$|€)", ln.label))):
                 continue  # header rows such as "June 30, 2026"
             if statement == "Notes":
-                if (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}[.,]$", ln.label)) and not ln.values:
+                mh = re.match(r"^note\s+(\d{1,2})\s*[–—:.\-]?\s+[A-Z]", text, re.I)
+                if mh and not ln.values and len(text) < 100:
+                    note_no = int(mh.group(1))      # "Note 7 – Property, plant and equipment"
+                    ln.new_section = True
+                    ln.label = f"{note_no}. " + re.sub(r"^note\s+\d{1,2}\s*[–—:.\-]?\s+", "", text, flags=re.I)
+                elif (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}[.,]$", ln.label)) and not ln.values:
                     note_no = int(re.match(r"\d+", ln.label).group())
                     ln.new_section = True
                 elif SUBNOTE_HEAD_RE.match(ln.label) and not ln.values:
@@ -600,6 +611,36 @@ def col_name(key):
 
 
 # ------------------------------------------------------------------ other checks
+
+# statements printed without brackets ("Cost of sales  8,460"): the caption says whether a figure is deducted
+PL_OUT_RE = re.compile(
+    r"^(less:?\s*)?(cost of (sales|revenue|goods sold)|distribution|selling|marketing|administrative|"
+    r"other (operating )?expenses|operating expenses|finance (costs?|expenses?)|interest (expense|payable)|"
+    r"(income )?tax(ation)?( expense| charge)?$|income tax expense|impairment|research and development)", re.I)
+CF_OUT_RE = re.compile(
+    r"^(less:?\s*)?(gain on|profit on (disposal|sale)|finance income|interest (income|received on)|"
+    r"increase in (inventor|stocks?|trade and other receivables|(trade )?receivables|prepayments|"
+    r"other receivables|contract assets)|decrease in (trade and other payables|(trade )?payables|provisions|"
+    r"contract liabilities)|(income )?tax(es)? paid|interest paid|purchases? of|acquisition of|"
+    r"payments? (for|to)|repayments? of|dividends? paid|principal (elements|portion)|net cash (used|outflow)|"
+    r"net decrease in cash)", re.I)
+
+
+def apply_unsigned_signs(lines):
+    """P&L, comprehensive income and cash flow blocks without a single bracketed figure are 'unsigned':
+    deductions are shown as positive numbers. Give those lines a negative sign so totals can be cast."""
+    flows = ("Statement of profit or loss", "Statement of comprehensive income", "Statement of cash flows")
+    for (scope, st), bl in blocks_by([l for l in lines if l.statement in flows],
+                                     lambda l: (l.scope, l.statement)).items():
+        if any(v < 0 for l in bl for v in l.values.values()):
+            continue
+        for l in bl:
+            lab = l.label.strip()
+            rx = CF_OUT_RE if st == "Statement of cash flows" else PL_OUT_RE
+            if l.values and rx.match(lab) and not re.match(r"^(net cash (from|generated)|net increase)", lab, re.I):
+                l.values = {k: -v for k, v in l.values.items()}
+                l.signed = True
+
 
 def blocks_by(lines, keyfn):
     out = {}
@@ -1115,7 +1156,7 @@ def check_inter_note_refs(lines, results):
                     record(scope, pno, f"{scope} - {short(st)}", text[:80], ref, box_at(spans, end))
     # note numbers in the Note column inside notes (e.g. "Conventional borrowings  5.1")
     for ln in lines:
-        if ln.statement == "Notes" and ln.note_ref and ln.note_ref_box:
+        if ln.statement == "Notes" and ln.note_ref and ln.note_ref_box and (ln.values or len(ln.label) <= 60):
             record(ln.scope, ln.page, f"{ln.scope} - Note {ln.note_no}", ln.label, ln.note_ref, ln.note_ref_box)
 
 
@@ -1212,8 +1253,12 @@ def statement_links(lines, results):
                         continue
                     seen.add(key)
                     ok = abs(a.values[k] - b.values[k]) <= TOL
-                    status_ = ok if (ok or kind == "same") else None
-                    msg = "" if ok else (f"Does not agree to {short(b.statement)} ({b.label})" if kind == "same" else
+                    # no overdraft or other reconciling line anywhere: the cash flow's cash must equal the balance sheet
+                    reconciling = any(re.search(r"overdraft|short[- ]term (investments|deposits)|bank borrowings",
+                                                x.label, re.I) and x.values for x in lines if x.scope == scope)
+                    status_ = ok if (ok or kind == "same" or not reconciling) else None
+                    msg = "" if ok else (f"Does not agree to {short(b.statement)} ({b.label})"
+                                         if kind == "same" or not reconciling else
                                          f"Differs from {b.label} on the financial position - check whether cash "
                                          "equivalents include other items (e.g. overdrafts, short-term investments)")
                     for x, y in ((a, b), (b, a)):
@@ -1222,8 +1267,28 @@ def statement_links(lines, results):
                                               y.values[k], status_, x.page, x.boxes[k], msg))
 
 
+PLACEHOLDER_RE = re.compile(r"\[?\s*\b(date|month|year|amount|name)\]|\[\s*(date|d+/m+/y+|●|•|x+|tbc|tbd|tba|amount|name|insert[^\]]{0,30}|to be [a-z]+)\s*\]|"
+                            r"\bTBC\b|\bTBD\b|\bXX+\b|\?\?\?")
+
+
+def check_placeholders(results):
+    """Draft text left in: "authorised for issue on [date]", "TBC", "XX"."""
+    for pno, rows in page_rows():
+        if pno in read_pdf.ocr_pages:
+            continue                           # OCR noise ("XX") is not a placeholder
+        scope, st = read_pdf.page_ctx.get(pno, ("Company", None))
+        for ws in rows:
+            text, spans = row_text(ws)
+            for m in PLACEHOLDER_RE.finditer(text):
+                results.append(Result("Placeholder", f"{scope} - {short(st) if st else 'Text'}", text[:80], "Text",
+                                      "[" + m.group().strip(" []") + "]" if "]" in m.group() else m.group(), None,
+                                      False, pno, box_at(spans, m.end()),
+                                      "Placeholder left in the draft - complete before issue"))
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
+    apply_unsigned_signs(lines)
     results = []
     for (scope, st), bl in blocks_by(lines, lambda l: (l.scope, l.statement)).items():
         if st == "Notes":
@@ -1244,10 +1309,12 @@ def run(current, prior=None):
     run.reporting_date = rd
     check_dates(results, rd)
     check_report(results, rd)
+    check_placeholders(results)
     if prior:
         saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages)
         cur_interim = is_interim()
         prior_lines = read_pdf(prior)
+        apply_unsigned_signs(prior_lines)
         same_period = is_interim() == cur_interim
         read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
         prior_year(lines, prior_lines, results, same_period)
@@ -1275,6 +1342,7 @@ CHECKS = [
     ("Date", "D", "Date", "Date agrees to the reporting date"),
     ("Report", "R", "Auditor's report", "Report refers to the reporting date and is dated after authorisation"),
     ("Note numbering", "NN", "Note numbering", "Notes are complete and match 'the annexed notes 1 to N'"),
+    ("Placeholder", "PH", "Placeholder", "No draft placeholders left ([date], TBC, XX)"),
 ]
 CODES = {name: code for name, code, _, _ in CHECKS}
 

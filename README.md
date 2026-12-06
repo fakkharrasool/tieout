@@ -21,6 +21,7 @@ Excel report has Summary, Exceptions, All checks and Legend sheets.
 | PY | Agreed to prior year | Comparative agrees to last year's financial statements (needs last year's PDF) |
 | D | Date | Statement headings, notes headings and the current-period column heading agree to the reporting date |
 | R | Auditor's report | Report refers to the reporting date and is dated on or after the date the statements were authorised |
+| PH | Placeholder | No draft placeholders left ([date], TBC, XX) |
 | NN | Note numbering | Notes 1 to N are all present and match "the annexed notes 1 to N" |
 
 Marks: green tick = agrees, red cross with a red box = exception, amber ? = review manually.
@@ -68,6 +69,11 @@ planted (late adjustment not flowed through, transpositions, undisclosed reclass
 review report copied from last year, wrong dates). Result: 486 checks, 30 exceptions, 0 false exceptions.
 15 of the 18 errors are caught; EPS, the cash flow working's opening profit and narrative figures in the
 directors' review are not checked yet.
+
+**Northbridge Components (fictional UK company, outside test file):** unsigned presentation (no brackets),
+normal-case headings, "Note 7 - Title" style. 270 checks, 6 exceptions: balance sheet out by 10, closing cash
+755 vs 850 (both sides), comparative provisions movement 10 vs audited 0, comparative cash generated from
+operations does not cast, "[date]" placeholder.
 
 **Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures
 (a balance sheet line, a P&L subtotal, a note movement, a cash flow line, a face-to-note difference,
