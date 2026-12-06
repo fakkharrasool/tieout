@@ -77,6 +77,7 @@ def run_tieout(current_file, prior_file):
             return None, pages, None, None
         results, _ = tieout.run(str(cur), str(pri) if pri else None)
         st.session_state.ocr_pages = sorted(p + 1 for p in getattr(tieout.read_pdf, "ocr_pages", set()))
+        st.session_state.was_marked = bool(getattr(tieout.read_pdf, "legend_pages", set()))
         stem = Path(current_file.name).stem
         xlsx, marked = tmp / f"{stem}_tieout_report.xlsx", tmp / f"{stem}_tickmarked.pdf"
         tieout.write_excel(results, xlsx, current_file.name)
@@ -127,6 +128,9 @@ def portal():
     c[1].metric("Checks run", len(rs))
     c[2].metric("Exceptions", len(exc))
     c[3].metric("To review", len(rev))
+    if st.session_state.get("was_marked"):
+        st.warning("This PDF was already tickmarked by an earlier run. The old legend page was removed, but old "
+                   "ticks are still on the pages - upload the original PDF for a clean copy.")
     ocr = st.session_state.get("ocr_pages") or []
     if ocr:
         st.info(f"{len(ocr)} scanned page(s) were read with OCR (pages {', '.join(map(str, ocr))}). "

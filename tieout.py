@@ -43,7 +43,8 @@ NOTEREF_RE = re.compile(r"^\d{1,2}(\.\d{1,2}){0,2}$")
 NOTE_HEAD_RE = re.compile(r"^(\d{1,2})[.,]\s+[A-Z][A-Z ,'&()/\-‘’]+")
 SUBNOTE_HEAD_RE = re.compile(r"^(\d{1,2})[.,](\d{1,2})(\.\d{1,2})?\.?\s+[A-Za-z]")
 TOTAL_WORDS = ("total", "net ", "profit ", "loss ", "profit for", "loss for", "gross ", "closing ",
-               "cash and cash equivalents at end")
+               "cash and cash equivalents at end", "operating profit", "operating loss", "cash generated from",
+               "cash used in operations", "cash at end", "balance at end", "balance at the end")
 SKIP_WORDS = {"rupees", "(rupees", "‘000)", "'000)", "’000)", "note", "rs", "(rs"}
 TOL = 1
 
@@ -84,6 +85,8 @@ class Line:
     new_section: bool = False                    # note / sub-note heading starts a fresh section
     ocr: bool = False                            # read from a scanned image
     note_ref_box: tuple | None = None            # where the note number sits on the page
+    table: str = ""                              # title of the note table the line belongs to
+    table_years: bool = False                    # the table's columns are years (current, prior)
 
     @property
     def is_total(self):
@@ -241,25 +244,50 @@ def split_panels(words):
 
 
 def page_columns(rows):
-    """Right edges of figure columns on one page: figures that sit to the right of all words."""
-    xs = []
+    """Figure columns on one page. Figures are usually right-aligned, but some reports left-align them;
+    use whichever edge lines the figures up best. Returns the column positions; the edge used is kept
+    in page_columns.edge ("x1" right, "x0" left)."""
+    toks = []
     for ws in rows:
         last_alpha = max((i for i, w in enumerate(ws) if has_letters(w["text"])), default=-1)
-        xs += [w["x1"] for w in ws[last_alpha + 1:]
-               if is_value_token(w["text"]) and len(w["text"]) >= 3]
-    xs.sort()
-    clusters = []
-    for x in xs:
-        if clusters and x - clusters[-1][-1] <= 3:
-            clusters[-1].append(x)
-        else:
-            clusters.append([x])
-    return [sum(c) / len(c) for c in clusters if len(c) >= 3]
+        toks += [w for w in ws[last_alpha + 1:] if is_value_token(w["text"]) and len(w["text"]) >= 3]
+
+    def clusters(edge):
+        xs = sorted(w[edge] for w in toks)
+        out = []
+        for x in xs:
+            if out and x - out[-1][-1] <= 3:
+                out[-1].append(x)
+            else:
+                out.append([x])
+        return [c for c in out if len(c) >= 3]
+
+    best = None
+    for edge in ("x1", "x0"):
+        cl = clusters(edge)
+        covered = sum(len(c) for c in cl)
+        score = (covered, -len(cl))
+        if best is None or score > best[0]:
+            best = (score, edge, [sum(c) / len(c) for c in cl])
+    page_columns.edge = best[1] if best else "x1"
+    return best[2] if best else []
 
 
-def title_of(text):
-    """Return (scope, statement) if this line is a statement title, else None."""
+page_columns.edge = "x1"
+
+
+STMT_RE = re.compile(r"^(\d{1,2}\.\s+)?(consolidated |company |group |separate )?(condensed )?(interim )?"
+                     r"(statement of (financial position|comprehensive income|profit or loss( and other comprehensive"
+                     r" income)?|changes in equity|cash flows?)|balance sheet|income statement)\b", re.I)
+
+
+def title_of(text, loose=False):
+    """Return (scope, statement) if this line is a statement title, else None.
+    loose=True also accepts titles in normal case ("2. Consolidated statement of cash flows")."""
     letters = re.sub(r"[^A-Za-z]", "", text)
+    if loose and len(text) < 90 and STMT_RE.match(text.strip()):
+        letters = letters.upper()
+        text = text.upper()
     if not letters or not letters.isupper():
         return None
     t = text.upper()
@@ -286,9 +314,14 @@ def read_pdf(path):
     with pdfplumber.open(path) as pdf:
         heights = [float(p.height) for p in pdf.pages]
         doc = pdfium.PdfDocument(path) if HAVE_OCR else None
+        read_pdf.legend_pages = set()
         for pno, p in enumerate(pdf.pages):
             ws = [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
                   if w.get("upright", True) and w.get("size", 9) > 5.2]
+            if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]):
+                read_pdf.legend_pages.add(pno)            # a legend page from an earlier run - ignore it
+                pages_words.append([])
+                continue
             for w in ws:
                 w["text"] = clean_token(w["text"])
             ws = [w for w in ws if w["text"]]
@@ -299,11 +332,16 @@ def read_pdf(path):
     read_pdf.ocr_pages = ocr_pages
     read_pdf.page_words = pages_words
     read_pdf.page_ctx = {}
+    # reports without a "Notes to the financial statements" heading: statements and notes are numbered sections
+    all_text = " ".join(w["text"] for ws in pages_words for w in ws).upper()
+    sections = "NOTES TO THE" not in all_text
+    read_pdf.section_mode = sections
     lines, scope, statement, note_no = [], "Company", None, None
     for pno, page_words in enumerate(pages_words):
       for words in split_panels(page_words):
         rows = group_rows(words)
         cols = page_columns(rows)
+        edge = page_columns.edge
         for ws in rows[:8]:
             t = title_of(" ".join(w["text"] for w in ws))
             if t and ws[0]["top"] < 160:
@@ -313,12 +351,24 @@ def read_pdf(path):
                 break
         for ws in rows:
             text = " ".join(w["text"] for w in ws)
+            if sections:
+                t = title_of(text, loose=True)
+                if t:
+                    scope, statement = t
+                    if "CONSOLIDATED" not in text.upper() and "GROUP" not in text.upper():
+                        scope = "Company"
+                    note_no = None
+                    continue
+                m = re.match(r"^(\d{1,2})\.\s+[A-Z][A-Za-z ,'&()/\-]+$", text)
+                if m and len(text) < 90 and not any(is_value_token(w["text"]) and len(w["text"]) >= 3 for w in ws):
+                    statement, note_no = "Notes", int(m.group(1))
             if title_of(text) or statement is None:
                 continue
             if (len(ws) == 1 and ws[0]["text"].isdigit() and len(ws[0]["text"]) <= 3) or \
                     ws[0]["top"] > heights[pno] - 45 or ws[-1]["bottom"] < 45:
                 continue  # page numbers, headers and footers
-            if any(k in text for k in ("Chairman", "Chief Executive", "annexed notes", "Half Yearly")):
+            if any(k in text for k in ("Chairman", "Chief Executive", "annexed notes", "Half Yearly",
+                                        "NOT FOR EXTERNAL USE")):
                 continue
             ln = Line(pno, min(w["top"] for w in ws), max(w["bottom"] for w in ws), "", scope, statement)
             ln.ocr = pno in ocr_pages
@@ -331,8 +381,9 @@ def read_pdf(path):
                 if i <= last_alpha:
                     label_words.append(t)
                     continue
-                near = min(cols, key=lambda c: abs(c - w["x1"])) if cols else None
-                aligned = near is not None and abs(near - w["x1"]) <= (12 if t == "-" else 5)
+                ex = w[edge]
+                near = min(cols, key=lambda c: abs(c - ex)) if cols else None
+                aligned = near is not None and abs(near - ex) <= (12 if t == "-" else 5)
                 if is_value_token(t) and aligned and round(near, 1) not in ln.values:
                     ln.values[round(near, 1)] = parse_num(t)
                     ln.boxes[round(near, 1)] = (w["x0"], w["top"], w["x1"], w["bottom"])
@@ -355,7 +406,8 @@ def read_pdf(path):
                 ln.label = text
                 ln.values, ln.boxes = {}, {}
             if (not ln.values and ln.label and YEAR_RE.match(ln.label.split(" ")[-1])
-                    and not NOTE_HEAD_RE.match(ln.label)):
+                    and not NOTE_HEAD_RE.match(ln.label)
+                    and not (statement == "Notes" and re.search(r"(000|£|\$|€)", ln.label))):
                 continue  # header rows such as "June 30, 2026"
             if statement == "Notes":
                 if (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}[.,]$", ln.label)) and not ln.values:
@@ -369,6 +421,19 @@ def read_pdf(path):
                 lines.append(ln)
     lines = merge_wrapped(lines)
     canonical_columns(lines)
+    table, last_note, years = "", None, False
+    for ln in lines:                                   # note tables: "PPE movement (£'000)", "Lease liabilities (Rs)"
+        if ln.statement != "Notes":
+            continue
+        if ln.note_no != last_note:
+            table, last_note = "", ln.note_no
+        if not ln.values and re.search(r"(000|rupees|£|\$|€)", ln.label, re.I) and len(ln.label) < 90:
+            years = len([t for t in ln.label.split() if YEAR_RE.match(t)]) >= 2
+            table = re.sub(r"\(?[£$€]?\s*'?‘?’?000\)?|\(?rupees[^)]*\)?|\(?in thousands?\)?|\b(19|20)\d{2}\b", "",
+                           ln.label, flags=re.I)
+            table = re.sub(r"\s+", " ", table).strip(" ()")
+        ln.table = table
+        ln.table_years = bool(table) and years if table else False
     for ln in lines:                                   # which statement each page belongs to
         read_pdf.page_ctx.setdefault(ln.page, (ln.scope, ln.statement))
     return lines
@@ -487,11 +552,13 @@ def cast_lines(lines, where, results, check="Casting"):
                     break
             item = ln.label or "(subtotal)"
             if not match:
-                if check == "Note casting" and ln.label and not lab.startswith("total"):
+                if check == "Note casting" and ln.label and not lab.startswith(("total", "closing", "balance at")):
                     sec.entries.append([v, False, (ln, key)])  # a labelled line in a note: treat as an item
                     continue
                 best = min(cands, key=lambda c: abs(c[1] - v))
-                labelled_note_total = check == "Note casting" and ln.label
+                near = abs(best[1] - v) <= 0.1 * max(abs(v), 1)
+                labelled_note_total = (check == "Note casting" and ln.label and lab.startswith("total")
+                                       and not near)
                 results.append(Result(check, where, item, col_name(key), v, best[1],
                                       None if labelled_note_total else False, ln.page, ln.boxes[key],
                                       "Labelled 'total' does not agree to the lines above - may not be a total, check"
@@ -550,6 +617,23 @@ def balance_check(lines, results):
         bs = [l for l in lines if l.scope == scope and l.statement == "Statement of financial position"]
         ta = next((l for l in bs if l.label.lower().strip() == "total assets"), None)
         tel = next((l for l in bs if "total equity and liabilities" in l.label.lower()), None)
+        na = next((l for l in bs if l.label.lower().startswith("net assets")), None)
+        if na and not tel:                             # "Net assets" followed by the equity lines
+            after = bs[bs.index(na) + 1:]
+            eq_total = next((l for l in after if l.label.lower().startswith("total equity")), None)
+            for k, v in na.values.items():
+                parts = [l for l in after if k in l.values and l is not eq_total]
+                if eq_total and k in eq_total.values:
+                    shown, box, pg = eq_total.values[k], eq_total.boxes[k], eq_total.page
+                elif parts:
+                    shown, box, pg = sum(l.values[k] for l in parts), na.boxes[k], na.page
+                else:
+                    continue
+                ok = abs(shown - v) <= TOL
+                results.append(Result("Balance", f"{scope} - financial position", "Net assets vs total equity",
+                                      col_name(k), shown, v, ok, pg, box,
+                                      "" if ok else "Equity does not agree to net assets"))
+            continue
         if not ta or not tel:
             continue
         for k in ta.values:
@@ -628,24 +712,39 @@ def norm(label):
 
 
 def prior_year(lines, prior_lines, results):
-    prior = {}
-    for l in prior_lines:
-        if l.statement != "Notes" and l.label and l.values:
-            prior.setdefault((l.scope, l.statement, norm(l.label)), l)
-    for ln in lines:
-        if ln.statement in ("Notes", "Statement of changes in equity") or not ln.label or len(ln.values) != 2:
+    """Comparatives (second column) agree to last year's current-year column. Statements are matched by
+    caption; note tables by note title, table title, caption and position."""
+    def keyed(ls):
+        out, seen = {}, {}
+        for l in ls:
+            if not l.label or not l.values or l.statement in (None, "Statement of changes in equity"):
+                continue
+            if l.statement == "Notes":
+                base = ("Notes", norm(l.table), norm(l.label))
+            else:
+                base = (l.statement, norm(l.label))
+            k = (l.scope,) + base
+            seen[k] = seen.get(k, 0) + 1
+            out.setdefault(k + (seen[k],), l)
+        return out
+
+    prior = keyed(prior_lines)
+    for k, ln in keyed(lines).items():
+        if len(ln.values) != 2 or (ln.statement == "Notes" and not ln.table_years):
             continue
-        p = prior.get((ln.scope, ln.statement, norm(ln.label)))
         k_py = sorted(ln.values)[1]
         v = ln.values[k_py]
-        where = f"{ln.scope} - {ln.statement.replace('Statement of ', '')}"
-        if p is None:
-            results.append(Result("Prior year", where, ln.label, "Comparative", v, None, None, ln.page,
-                                  ln.boxes[k_py], "Line not found in prior-year statements - check manually"))
+        where = f"{ln.scope} - " + (f"Note {ln.note_no}" if ln.statement == "Notes" else short(ln.statement))
+        p = prior.get(k)
+        if p is None or not p.values:
+            if ln.statement != "Notes":
+                results.append(Result("Prior year", where, ln.label, "Comparative", v, None, None, ln.page,
+                                      ln.boxes[k_py], "Line not found in prior-year statements - check manually"))
             continue
         pv = p.values[sorted(p.values)[0]]
         ok = abs(v - pv) <= TOL
-        results.append(Result("Prior year", where, ln.label, "Comparative", v, pv, ok, ln.page, ln.boxes[k_py],
+        results.append(Result("Prior year", where, ln.label + (f" ({ln.table})" if ln.table else ""), "Comparative",
+                              v, pv, ok, ln.page, ln.boxes[k_py],
                               "" if ok else "Comparative does not agree to prior-year figure"))
 
 
@@ -765,7 +864,10 @@ def check_dates(results, rd):
         if not first_data:
             continue
         cx = cols[0]
-        head = [w for ws in prow[:first_data] for w in ws if cx - 45 < w["x1"] <= cx + 8 and w["x0"] > cx - 90]
+        if page_columns.edge == "x0":
+            head = [w for ws in prow[:first_data] for w in ws if cx - 8 <= w["x0"] < cx + 45]
+        else:
+            head = [w for ws in prow[:first_data] for w in ws if cx - 45 < w["x1"] <= cx + 8 and w["x0"] > cx - 90]
         if not head:
             continue
         text, spans = row_text(head)
@@ -968,6 +1070,50 @@ def check_inter_note_refs(lines, results):
             record(ln.scope, ln.page, f"{ln.scope} - Note {ln.note_no}", ln.label, ln.note_ref, ln.note_ref_box)
 
 
+def stem_words(t):
+    t = t.lower().replace("ppe", "property plant equipment")
+    return {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", t)} - {w.rstrip("s") for w in STOP} - {
+        "movement", "balance", "book", "value", "opening", "closing", "analysi", "breakdown", "per"}
+
+
+def caption_ties(lines, results):
+    """No note numbers on the statements: tie each note table's closing / total figure to the statement
+    line(s) with the same caption (e.g. 'Intangible asset movement' -> 'Intangible assets')."""
+    face = [l for l in lines if l.statement not in (None, "Notes") and l.values and l.label]
+    if any(l.note_ref for l in face):
+        return
+    tables = {}
+    for ln in lines:
+        if ln.statement == "Notes" and ln.table and ln.values:
+            tables.setdefault((ln.scope, ln.note_no, ln.table), []).append(ln)
+    for (scope, n, title), tl in tables.items():
+        tw = stem_words(title)
+        if not tw:
+            continue
+        total = next((l for l in reversed(tl) if l.is_total or l.label.lower().startswith(("closing", "total"))), None)
+        if total is None:
+            continue
+        matches = [l for l in face if l.scope == scope and not l.is_total and stem_words(l.label)
+                   and stem_words(l.label) <= tw]
+        if not matches:
+            continue
+        for k, v in total.values.items():
+            m = [l for l in matches if k in l.values]
+            if not m:
+                continue
+            shown = sum(abs(l.values[k]) for l in m)
+            ok = abs(shown - abs(v)) <= TOL
+            caption = " + ".join(l.label for l in m)
+            results.append(Result("Note tie", f"{scope} - Note {n}", f"{title}: {total.label} vs {caption}",
+                                  col_name(k), v, shown if not ok else v, ok, total.page, total.boxes[k],
+                                  "" if ok else f"Note total does not agree to the statement ({caption})"))
+            for l in m:
+                together = f"Together with {', '.join(o.label for o in m if o is not l)}: {fmt(shown)} " if len(m) > 1 else ""
+                results.append(Result("Note tie", f"{l.scope} - {short(l.statement)}", f"{l.label} (note {n}: {title})",
+                                      col_name(k), shown if len(m) > 1 else l.values[k], v, ok, l.page, l.boxes[k],
+                                      "" if ok else together + f"does not agree to note {n} ({title}) total of {fmt(v)}"))
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
     results = []
@@ -981,6 +1127,7 @@ def run(current, prior=None):
     balance_check(lines, results)
     cross_cast_soce(lines, results)
     note_ties(lines, results)
+    caption_ties(lines, results)
     check_note_references(lines, results)
     check_inter_note_refs(lines, results)
     check_note_numbering(lines, results)
@@ -1237,6 +1384,8 @@ def write_marked_pdf(src, results, path, source_name=None):
                 c.rect(x0 - 1.2, h - bottom - 1.2, x1 - x0 + 2.4, bottom - top + 2.4, stroke=1, fill=0)
         c.save()
         page.merge_page(PdfReader(str(tmp)).pages[0])
+    for pno in sorted(getattr(read_pdf, "legend_pages", set()), reverse=True):
+        del writer.pages[pno]                       # drop the legend from an earlier run
     first = writer.pages[0]
     size = (float(first.mediabox.width), float(first.mediabox.height))
     if size[0] > size[1]:

@@ -42,12 +42,19 @@ The arithmetic is plain code, with no AI, so every check is exact (tolerance of 
 
 ## Test results
 **Fauji Fertilizer half-yearly report, June 2026 (51 pages, company and consolidated):**
-1,183 checks, 1,171 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
+1,179 checks, 1,167 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
 (narrative, no table to tie to) and a "Total interest earned" line in the Shariah note that is not a total.
 
 **Mari Energies half-yearly report, Dec 2025 (66 pages, 20 of them scanned):**
-915 checks, 874 agree, 19 exceptions, 22 to review. The consolidated statements (text) tie out with no
+974 checks, 931 agree, 21 exceptions, 22 to review. The consolidated statements (text) tie out with no
 false exceptions; the 20 exceptions are on the scanned company-only pages, mostly OCR misreads to confirm.
+
+**Northstar Components (fictional UK group, FY2025, with FY2024 as prior year):** a test file with
+deliberate errors and a different layout (numbered sections, left-aligned figures, no note numbers on the
+statements). All planted errors are caught: cash generated from operations (both years), net increase in
+cash, 2024 closing cash, intangibles note (695 vs 630) and its tie to the balance sheet (610), lease note
+(960 vs 940) and its tie to the balance sheet, and the comparatives that differ from the FY2024 file.
+Where statements carry no note numbers, note tables are tied to statement lines by caption.
 
 **Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures
 (a balance sheet line, a P&L subtotal, a note movement, a cash flow line, a face-to-note difference,
