@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{APP}} - financial statement tie-out</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header><div class="wrap">
+  <div class="logo"><span>&#10003;</span>{{APP}}</div>
+  <div><span id="who" class="muted small hide-sm"></span>
+    <form method="post" action="/logout" style="display:inline"><button class="link">Log out</button></form></div>
+</div></header>
+
+<main class="wrap">
+  <div class="card">
+    <h1>Tie out a set of financial statements</h1>
+    <p class="muted">Upload the PDF. You get a tickmarked PDF with a legend and an Excel report of every check.</p>
+    <div class="drops">
+      <label class="drop" id="drop-current">
+        <strong>Financial statements to check</strong>
+        <span class="muted small">PDF, drop here or tap to choose</span>
+        <span class="file" id="name-current"></span>
+        <input type="file" id="current" accept="application/pdf,.pdf">
+      </label>
+      <label class="drop" id="drop-prior">
+        <strong>Last year's audited statements</strong>
+        <span class="muted small">Optional - for prior-year checks</span>
+        <span class="file" id="name-prior"></span>
+        <input type="file" id="prior" accept="application/pdf,.pdf">
+      </label>
+    </div>
+    <div class="actions">
+      <button class="primary" id="run" disabled>Run tie-out</button>
+      <button id="clear" hidden>Clear</button>
+    </div>
+    <div id="upload-msg"></div>
+    <p class="muted small" style="margin-bottom:0">Files are deleted after <span id="keep">30</span> minutes.
+      <a href="/privacy">How we handle your files</a></p>
+  </div>
+
+  <div class="card" id="jobs-card" hidden>
+    <h2>Results</h2>
+    <div id="jobs"></div>
+  </div>
+
+  <div class="card">
+    <details>
+      <summary>What each tickmark means</summary>
+      <div class="table"><table id="legend"><thead><tr><th>Code</th><th>Check</th><th>What it confirms</th></tr></thead><tbody></tbody></table></div>
+      <p class="muted small">Green tick = agrees, red cross with a box = exception, amber ? = review manually.</p>
+    </details>
+  </div>
+</main>
+<footer>{{APP}} checks arithmetic and references. It does not replace review and judgement.</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

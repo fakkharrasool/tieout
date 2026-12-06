@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{APP}} - log in</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="wrap">
+  <div class="login">
+    <div class="logo" style="justify-content:center;margin-bottom:18px"><span>&#10003;</span>{{APP}}</div>
+    <div class="card">
+      <h1>Log in</h1>
+      <p class="muted small">Automatic casting, note referencing and prior-year checks for financial statements.</p>
+      <div id="err" class="error" hidden>Login or password not recognised.</div>
+      <form method="post" action="/login">
+        <label for="user">Firm login</label>
+        <input id="user" name="user" type="text" autocomplete="username" autocapitalize="none" required>
+        <label for="pw">Password</label>
+        <input id="pw" name="password" type="password" autocomplete="current-password" required>
+        <button class="primary" style="width:100%">Log in</button>
+      </form>
+    </div>
+    <p class="muted small" style="text-align:center"><a href="/privacy">How we handle your files</a></p>
+  </div>
+</main>
+<script>if (location.search.includes("error")) document.getElementById("err").hidden = false;</script>
+</body>
+</html>

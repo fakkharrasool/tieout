@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: tieout
+    runtime: docker
+    plan: free          # change to starter ($7/month) before real firms use it - free sleeps when idle
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: TIEOUT_USERS
+        sync: false     # Render asks for this when you create the service, e.g. fk:Some-Long-Password
+      - key: KEEP_MINUTES
+        value: "30"

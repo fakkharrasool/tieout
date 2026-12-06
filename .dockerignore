@@ -1,0 +1,7 @@
+.git
+__pycache__
+samples
+*.pdf
+*.xlsx
+usage_log.csv
+.streamlit

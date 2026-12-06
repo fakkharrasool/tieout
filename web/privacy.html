@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{APP}} - how we handle your files</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header><div class="wrap"><a class="logo" href="/" style="text-decoration:none;color:inherit"><span>&#10003;</span>{{APP}}</a></div></header>
+<main class="wrap">
+  <div class="card">
+    <h1>How we handle your files</h1>
+    <p class="muted">Draft - to be reviewed by a lawyer before client files are processed.</p>
+    <h2>What happens to an upload</h2>
+    <ul>
+      <li>Your PDF is saved to a temporary folder on the server, used only for your run.</li>
+      <li>The original uploads are deleted as soon as the check finishes.</li>
+      <li>The tickmarked PDF and Excel report stay available to your login for {{KEEP}} minutes, then they are
+        deleted. You can delete them earlier with "Delete now".</li>
+      <li>Restarting the server deletes everything in the temporary folder.</li>
+      <li>Nothing is stored in a database. Files are never used to train any model, and no AI service sees them:
+        the checks are plain arithmetic run on our server.</li>
+    </ul>
+    <h2>What we log</h2>
+    <p>For each run: your firm login, the time, the page count and how many checks, exceptions and review items
+      there were. We do not log file names, company names or any figures.</p>
+    <h2>Who can see results</h2>
+    <p>Only the firm login that uploaded the file. Connections are encrypted (HTTPS).</p>
+    <h2>Your responsibility</h2>
+    <p>{{APP}} is a tool to help with tie-out. It does not replace the preparer's or auditor's review and
+      judgement, and you remain responsible for your work papers and your client's confidentiality terms.</p>
+    <p><a href="/">Back</a></p>
+  </div>
+</main>
+</body>
+</html>

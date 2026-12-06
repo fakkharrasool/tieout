@@ -26,6 +26,10 @@ Excel report has Summary, Exceptions, All checks and Legend sheets.
 Marks: green tick = agrees, red cross with a red box = exception, amber ? = review manually.
 The arithmetic is plain code, with no AI, so every check is exact (tolerance of 1 for rounding).
 
+## Web app
+`server.py` (FastAPI) with the pages in `web/` is the portal: login, upload, results, downloads, files
+deleted after 30 minutes. Deployment steps are in DEPLOY.md (Render). `app.py` is the older Streamlit portal.
+
 ## How to run it
 1. Install Python 3.10+ from python.org.
 2. In a terminal in this folder: `pip install pdfplumber pypdf reportlab openpyxl`

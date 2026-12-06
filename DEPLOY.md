@@ -1,6 +1,28 @@
-# Putting the TieOut portal online
+# Putting TieOut online
 
-## Option A - free private demo (about 30 minutes)
+## Main app: Render (server.py)
+The web app in `server.py` + `web/` replaces the Streamlit portal. It has its own login page, a results list,
+auto-deletion of files after 30 minutes and a "How we handle your files" page.
+
+1. Go to render.com and sign up with GitHub.
+2. Click **New > Blueprint**, pick the `tieout` repository. Render reads `render.yaml`.
+3. When it asks for `TIEOUT_USERS`, enter the logins, comma-separated: `fk:Long-Password-1,firm2:Long-Password-2`
+   (no spaces; passwords can't contain `,` or `:`).
+4. Click **Apply**. The first build takes 5-10 minutes. The app is then at `https://tieout-xxxx.onrender.com`.
+5. To add a firm later: **Environment** tab > edit `TIEOUT_USERS` > Save (the app restarts by itself).
+
+Free plan: the app sleeps after 15 minutes without visits and takes about a minute to wake. Fine for testing.
+Before real firms use it, switch the service to **Starter** ($7/month, always on) under **Settings > Instance type**.
+Later: add your own domain under **Settings > Custom domains** (e.g. app.yourbrand.pk).
+
+Run it on your own computer: `pip install -r requirements.txt` then `uvicorn server:app --reload`,
+open http://localhost:8000 (login demo / demo).
+
+## Old portal: Streamlit (app.py)
+Still works and is kept until the Render app is live.
+
+
+### Option A - free private demo (about 30 minutes)
 Good for showing firms the tool with public statements. Not for real client files (see Option B).
 
 1. Create a free GitHub account (github.com) and a new **private** repository called `tieout`.
@@ -15,7 +37,7 @@ Good for showing firms the tool with public statements. Not for real client file
    ```
 5. Click **Deploy**. You get a web address like `https://tieout.streamlit.app` to share with pilot firms.
 
-## Option B - your own server (for real client files)
+### Option B - your own server (for real client files)
 Firms will want their data on a server you control, with a contract behind it.
 1. Rent a small cloud server (DigitalOcean, Hetzner or AWS, roughly $6-12 a month).
 2. Install Python, copy the files, run `pip install -r requirements.txt`.

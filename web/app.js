@@ -1,0 +1,126 @@
+const $ = (id) => document.getElementById(id);
+const files = { current: null, prior: null };
+let maxMb = 25;
+let polling = null;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { credentials: "same-origin", ...opts });
+  if (r.status === 401) { location.href = "/"; throw new Error("logged out"); }
+  const body = r.headers.get("content-type")?.includes("json") ? await r.json() : null;
+  if (!r.ok) throw new Error(body?.detail || `Error ${r.status}`);
+  return body;
+}
+
+function setFile(kind, f) {
+  if (f && !/\.pdf$/i.test(f.name)) { message("bad", `${f.name} is not a PDF.`); return; }
+  if (f && f.size > maxMb * 1024 * 1024) { message("bad", `Files must be under ${maxMb} MB.`); return; }
+  files[kind] = f || null;
+  $(`name-${kind}`).textContent = f ? `${f.name} (${(f.size / 1048576).toFixed(1)} MB)` : "";
+  $(`drop-${kind}`).classList.toggle("has", !!f);
+  $("run").disabled = !files.current;
+  $("clear").hidden = !files.current && !files.prior;
+  message();
+}
+
+function message(kind, text) {
+  $("upload-msg").innerHTML = text ? `<div class="note ${kind}">${esc(text)}</div>` : "";
+}
+
+for (const kind of ["current", "prior"]) {
+  const drop = $(`drop-${kind}`), input = $(kind);
+  input.addEventListener("change", () => setFile(kind, input.files[0]));
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); setFile(kind, e.dataTransfer.files[0]); });
+}
+
+$("clear").onclick = () => { $("current").value = ""; $("prior").value = ""; setFile("current"); setFile("prior"); };
+
+$("run").onclick = async () => {
+  const fd = new FormData();
+  fd.append("current", files.current);
+  if (files.prior) fd.append("prior", files.prior);
+  $("run").disabled = true;
+  message("info", "Uploading...");
+  try {
+    await api("/api/jobs", { method: "POST", body: fd });
+    $("clear").click();
+    message();
+    refresh();
+  } catch (e) {
+    message("bad", e.message);
+    $("run").disabled = !files.current;
+  }
+};
+
+function metric(label, value, cls = "") { return `<div class="metric ${cls}"><b>${value}</b><span class="muted small">${label}</span></div>`; }
+
+function renderJob(j) {
+  const head = `<div class="job-head"><span class="job-name">${esc(j.name)}</span>
+    <span class="muted small">${j.prior_name ? "with prior year: " + esc(j.prior_name) : "no prior-year file"}</span></div>`;
+  if (j.status === "queued")
+    return `<div class="job">${head}<p><span class="spinner"></span>Waiting - number ${j.position} in the queue.</p></div>`;
+  if (j.status === "running")
+    return `<div class="job">${head}<p><span class="spinner"></span>Checking every figure... ${j.elapsed}s
+      <span class="muted small">(scanned pages take longer)</span></p></div>`;
+  if (j.status === "failed")
+    return `<div class="job">${head}<div class="note bad">${esc(j.error)}</div>
+      <button class="link" data-del="${j.id}">Remove</button></div>`;
+
+  const notes = [];
+  if (j.exceptions === 0) notes.push(`<div class="note ok">No exceptions found. Review any amber items, then spot-check the tickmarked PDF.</div>`);
+  if (j.ocr_pages?.length) notes.push(`<div class="note info">${j.ocr_pages.length} scanned page(s) were read with OCR (pages ${j.ocr_pages.join(", ")}). Exceptions on these pages may be misread figures - confirm them against the PDF.</div>`);
+  if (j.was_marked) notes.push(`<div class="note warn">This PDF was already tickmarked by an earlier run. Upload the original PDF for a clean copy.</div>`);
+
+  const byCheck = j.by_check.map((c) => `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.check)}</td>
+    <td class="num">${c.agree}</td><td class="num">${c.exceptions}</td><td class="num">${c.review}</td></tr>`).join("");
+  const items = j.items.map((r) => `<tr><td><span class="pill ${r.status}">${r.status}</span></td><td class="num">${r.page}</td>
+    <td>${esc(r.check)}</td><td>${esc(r.where)}</td><td>${esc(r.line)}</td><td>${esc(r.column)}</td>
+    <td class="num">${esc(r.shown)}</td><td class="num">${esc(r.expected)}</td><td>${esc(r.comment)}</td></tr>`).join("");
+
+  return `<div class="job">${head}
+    <div class="metrics">${metric("Checks run", j.checks)}${metric("Agree", j.agree, "ok")}
+      ${metric("Exceptions", j.exceptions, j.exceptions ? "bad" : "")}${metric("To review", j.review, j.review ? "warn" : "")}</div>
+    ${notes.join("")}
+    <div class="actions">
+      <a class="btn primary" href="/api/jobs/${j.id}/pdf">Tickmarked PDF</a>
+      <a class="btn" href="/api/jobs/${j.id}/xlsx">Excel report</a>
+      <button class="link" data-del="${j.id}">Delete now</button>
+    </div>
+    <p class="muted small">${j.pages} pages, ${j.seconds}s. Deleted automatically in ${j.expires_in} min.</p>
+    <details><summary>Checks by type</summary><div class="table"><table>
+      <thead><tr><th>Code</th><th>Check</th><th>Agree</th><th>Exceptions</th><th>Review</th></tr></thead><tbody>${byCheck}</tbody></table></div></details>
+    ${items ? `<details ${j.exceptions ? "open" : ""}><summary>Exceptions and items to review (${j.items.length})</summary><div class="table"><table>
+      <thead><tr><th>Status</th><th>Page</th><th>Check</th><th>Where</th><th>Line</th><th>Column</th><th>Shown</th><th>Expected</th><th>Comment</th></tr></thead>
+      <tbody>${items}</tbody></table></div></details>` : ""}
+  </div>`;
+}
+
+async function refresh() {
+  const jobs = await api("/api/jobs");
+  const openState = {};
+  document.querySelectorAll("#jobs details").forEach((d, i) => (openState[i] = d.open));
+  $("jobs-card").hidden = !jobs.length;
+  $("jobs").innerHTML = jobs.map(renderJob).join("");
+  document.querySelectorAll("#jobs details").forEach((d, i) => { if (i in openState) d.open = openState[i]; });
+  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+    try { await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
+    refresh();
+  }));
+  clearTimeout(polling);
+  if (jobs.some((j) => j.status === "queued" || j.status === "running")) polling = setTimeout(refresh, 2000);
+  else polling = setTimeout(refresh, 60000); // keeps the expiry countdown current
+}
+
+(async () => {
+  const me = await api("/api/me");
+  maxMb = me.max_mb;
+  $("who").textContent = `Logged in as ${me.user}`;
+  $("keep").textContent = me.keep_minutes;
+  const checks = await api("/api/checks");
+  $("legend").querySelector("tbody").innerHTML = checks.map((c) =>
+    `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.name)}</td><td>${esc(c.meaning)}</td></tr>`).join("");
+  refresh();
+})();
