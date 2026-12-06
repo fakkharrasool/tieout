@@ -574,45 +574,44 @@ def write_excel(results, path, source):
 
 
 def write_marked_pdf(src, results, path):
-    reader = PdfReader(src)
-    writer = PdfWriter()
+    writer = PdfWriter(clone_from=src)          # pages belong to the writer before they are stamped
     green, red, amber = Color(0.1, 0.55, 0.2), Color(0.85, 0.1, 0.1), Color(0.85, 0.55, 0.0)
     by_page = {}
     for r in results:
         if r.box:
             by_page.setdefault(r.page, []).append(r)
     tmp = Path(path).with_suffix(".overlay.tmp.pdf")
-    for pno, page in enumerate(reader.pages):
+    for pno, page in enumerate(writer.pages):
         marks = by_page.get(pno)
-        if marks:
-            w, h = float(page.mediabox.width), float(page.mediabox.height)
-            c = canvas.Canvas(str(tmp), pagesize=(w, h))
-            slots = {}
-            for r in marks:
-                x0, top, x1, bottom = r.box
-                k = (round(x1), round(top))
-                n = slots.get(k, 0)
-                slots[k] = n + 1
-                x, y = x1 + 1.5, h - bottom + 0.5 + n * 5.5
-                col = green if r.ok else (amber if r.ok is None else red)
-                c.setStrokeColor(col)
-                c.setFillColor(col)
-                c.setLineWidth(0.8)
-                if r.ok:
-                    c.lines([(x, y + 2.2, x + 1.5, y + 0.8), (x + 1.5, y + 0.8, x + 4.5, y + 4.5)])
-                elif r.ok is None:
-                    c.setFont("Helvetica-Bold", 5)
-                    c.drawString(x + 0.5, y + 0.5, "?")
-                else:
-                    c.lines([(x, y + 0.8, x + 3.8, y + 4.6), (x, y + 4.6, x + 3.8, y + 0.8)])
-                c.setFont("Helvetica-Bold", 3.6)
-                c.drawString(x + 5, y + 1, CODES[r.check])
-                if r.ok is not True:
-                    c.setLineWidth(0.6)
-                    c.rect(x0 - 1.2, h - bottom - 1.2, x1 - x0 + 2.4, bottom - top + 2.4, stroke=1, fill=0)
-            c.save()
-            page.merge_page(PdfReader(str(tmp)).pages[0])
-        writer.add_page(page)
+        if not marks:
+            continue
+        w, h = float(page.mediabox.width), float(page.mediabox.height)
+        c = canvas.Canvas(str(tmp), pagesize=(w, h))
+        slots = {}
+        for r in marks:
+            x0, top, x1, bottom = r.box
+            k = (round(x1), round(top))
+            n = slots.get(k, 0)
+            slots[k] = n + 1
+            x, y = x1 + 1.5, h - bottom + 0.5 + n * 5.5
+            col = green if r.ok else (amber if r.ok is None else red)
+            c.setStrokeColor(col)
+            c.setFillColor(col)
+            c.setLineWidth(0.8)
+            if r.ok:
+                c.lines([(x, y + 2.2, x + 1.5, y + 0.8), (x + 1.5, y + 0.8, x + 4.5, y + 4.5)])
+            elif r.ok is None:
+                c.setFont("Helvetica-Bold", 5)
+                c.drawString(x + 0.5, y + 0.5, "?")
+            else:
+                c.lines([(x, y + 0.8, x + 3.8, y + 4.6), (x, y + 4.6, x + 3.8, y + 0.8)])
+            c.setFont("Helvetica-Bold", 3.6)
+            c.drawString(x + 5, y + 1, CODES[r.check])
+            if r.ok is not True:
+                c.setLineWidth(0.6)
+                c.rect(x0 - 1.2, h - bottom - 1.2, x1 - x0 + 2.4, bottom - top + 2.4, stroke=1, fill=0)
+        c.save()
+        page.merge_page(PdfReader(str(tmp)).pages[0])
     tmp.unlink(missing_ok=True)
     with open(path, "wb") as f:
         writer.write(f)
