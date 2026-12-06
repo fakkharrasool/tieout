@@ -1,18 +1,28 @@
-# FS Tie-out prototype v0.4
+# FS Tie-out prototype v0.5
 
 Upload a financial statements PDF and get back a tickmarked PDF plus an Excel exceptions report.
 
 ## What it checks
-| Code | Check | What it means |
-| --- | --- | --- |
-| C | Casting | Totals and subtotals on the statements add up, in every column |
-| X | Cross-cast | In the statement of changes in equity, each row's total equals its columns |
-| B | Balance | Total assets equal total equity and liabilities |
-| NC | Note casting | Figures inside notes add up to their subtotals and totals |
-| N | Note tie | Each face figure with a note number is found in that note |
-| PY | Prior year | Comparatives equal last year's figures (when a prior-year PDF is supplied) |
+Every verified figure gets a tick on the PDF, with a code for each check. Several checks on one figure share
+one tick (for example `F·N`). A legend and summary page is added at the end of the tickmarked PDF, and the
+Excel report has Summary, Exceptions, All checks and Legend sheets.
 
-Results are marked: green tick = agrees, red cross = exception, amber ? = review manually.
+| Code | Check | What it confirms |
+| --- | --- | --- |
+| C | Cast | Total or subtotal agrees to the figures above it |
+| F | Footed | Figure is included in a total that casts |
+| X | Cross-cast | Row total agrees to the columns across (equity statement), including an owners' sub-total column |
+| B | Balances | Total assets agree to total equity and liabilities |
+| NC | Note cast | Figures inside the note add up to its subtotals and totals |
+| N | Agreed to note | Figure on the statement agrees to the note |
+| NR | Note reference | Referenced note exists and its title matches the line caption |
+| IR | Inter-note reference | Note or sub-note referred to ("as detailed in note 7.1", "5.1" in a note) exists |
+| PY | Agreed to prior year | Comparative agrees to last year's financial statements (needs last year's PDF) |
+| D | Date | Statement headings, notes headings and the current-period column heading agree to the reporting date |
+| R | Auditor's report | Report refers to the reporting date and is dated on or after the date the statements were authorised |
+| NN | Note numbering | Notes 1 to N are all present and match "the annexed notes 1 to N" |
+
+Marks: green tick = agrees, red cross with a red box = exception, amber ? = review manually.
 The arithmetic is plain code, with no AI, so every check is exact (tolerance of 1 for rounding).
 
 ## How to run it
@@ -32,11 +42,11 @@ The arithmetic is plain code, with no AI, so every check is exact (tolerance of 
 
 ## Test results
 **Fauji Fertilizer half-yearly report, June 2026 (51 pages, company and consolidated):**
-355 checks, 343 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
+1,183 checks, 1,171 agree, 0 exceptions, 12 to review. The review items are notes 6 and 11
 (narrative, no table to tie to) and a "Total interest earned" line in the Shariah note that is not a total.
 
 **Mari Energies half-yearly report, Dec 2025 (66 pages, 20 of them scanned):**
-314 checks, 292 agree, 20 exceptions, 2 to review. The consolidated statements (text) tie out with no
+915 checks, 874 agree, 19 exceptions, 22 to review. The consolidated statements (text) tie out with no
 false exceptions; the 20 exceptions are on the scanned company-only pages, mostly OCR misreads to confirm.
 
 **Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures

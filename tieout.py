@@ -51,7 +51,7 @@ TOL = 1
 def parse_num(t):
     if t == "-":
         return 0
-    neg = (t.startswith("(") and t.endswith(")")) or t.startswith("-")
+    neg = t.startswith("(") or t.endswith(")") or t.startswith("-")   # "(83,130)" sometimes arrives as "83,130)"
     v = float(t.strip("()-").replace(",", ""))
     v = int(v) if v.is_integer() else v
     return -v if neg else v
@@ -60,6 +60,8 @@ def parse_num(t):
 def fmt(v):
     if v is None:
         return ""
+    if isinstance(v, str):
+        return v
     if isinstance(v, float):
         s = f"{abs(v):,.2f}"
     else:
@@ -81,6 +83,7 @@ class Line:
     note_no: int | None = None                   # note this line sits in (notes section)
     new_section: bool = False                    # note / sub-note heading starts a fresh section
     ocr: bool = False                            # read from a scanned image
+    note_ref_box: tuple | None = None            # where the note number sits on the page
 
     @property
     def is_total(self):
@@ -148,6 +151,8 @@ OCR_DPI = 300
 
 def clean_token(t):
     t = t.strip("|—–_[]{}")
+    if t in ("(", ")", "-(", "(-"):                                # a bracket split off from its figure
+        return ""
     if re.fullmatch(r"\(?-?\d{1,3}(\.\d{3})+\)?", t):          # OCR reads thousand commas as dots
         t = t.replace(".", ",")
     return t
@@ -174,15 +179,16 @@ def ocr_page(doc, pno):
 
 def without_overlapping_spaces(page):
     """Some PDFs place a space character on top of digits (\"9 79,515\"); drop spaces that overlap a character."""
-    chars = [c for c in page.chars if c["text"] != " "]
+    chars = [c for c in page.chars if c["text"].isdigit()]
     by_row = {}
     for c in chars:
         by_row.setdefault(round(c["top"]), []).append((c["x0"], c["x1"]))
 
     def overlaps(sp):
+        width = max(sp["x1"] - sp["x0"], 0.1)
         for key in (round(sp["top"]) - 1, round(sp["top"]), round(sp["top"]) + 1):
             for x0, x1 in by_row.get(key, ()):
-                if min(x1, sp["x1"]) - max(x0, sp["x0"]) > 0.2:
+                if min(x1, sp["x1"]) - max(x0, sp["x0"]) >= 0.5 * width:   # a space sitting on a digit
                     return True
         return False
 
@@ -291,6 +297,8 @@ def read_pdf(path):
                 ocr_pages.add(pno)
             pages_words.append(ws)
     read_pdf.ocr_pages = ocr_pages
+    read_pdf.page_words = pages_words
+    read_pdf.page_ctx = {}
     lines, scope, statement, note_no = [], "Company", None, None
     for pno, page_words in enumerate(pages_words):
       for words in split_panels(page_words):
@@ -334,6 +342,7 @@ def read_pdf(path):
                     ln.boxes[round(w["x1"], 1)] = (w["x0"], w["top"], w["x1"], w["bottom"])
                 elif NOTEREF_RE.match(t) and ln.note_ref is None and label_words and w["x0"] > 150:
                     ln.note_ref = t
+                    ln.note_ref_box = (w["x0"], w["top"], w["x1"], w["bottom"])
                 else:
                     label_words.append(t)
             ln.label = " ".join(label_words).strip()
@@ -345,7 +354,8 @@ def read_pdf(path):
                 # a sentence that happens to end with an amount: narrative, not a figure
                 ln.label = text
                 ln.values, ln.boxes = {}, {}
-            if not ln.values and ln.label and YEAR_RE.match(ln.label.split(" ")[-1]):
+            if (not ln.values and ln.label and YEAR_RE.match(ln.label.split(" ")[-1])
+                    and not NOTE_HEAD_RE.match(ln.label)):
                 continue  # header rows such as "June 30, 2026"
             if statement == "Notes":
                 if (NOTE_HEAD_RE.match(ln.label) or re.match(r"^\d{1,2}[.,]$", ln.label)) and not ln.values:
@@ -359,6 +369,8 @@ def read_pdf(path):
                 lines.append(ln)
     lines = merge_wrapped(lines)
     canonical_columns(lines)
+    for ln in lines:                                   # which statement each page belongs to
+        read_pdf.page_ctx.setdefault(ln.page, (ln.scope, ln.statement))
     return lines
 
 
@@ -435,7 +447,7 @@ def cast_lines(lines, where, results, check="Casting"):
             total = ln.is_total or (lab.startswith("balance as at") and sec.entries) or ln.label.endswith(":")
             if not total:
                 less = lab.startswith("less") or any(m[1] for m in sec.markers)
-                sec.entries.append([-v if less and v > 0 else v, False])
+                sec.entries.append([-v if less and v > 0 else v, False, (ln, key)])
                 continue
             # candidate explanations for this total, most specific first
             cands = []
@@ -462,7 +474,7 @@ def cast_lines(lines, where, results, check="Casting"):
             for k in range(2, len(since)):
                 cands.append(("tail", sum(e[0] for e in since[-k:]), len(sec.entries) - k, False))
             if not cands:          # an opening figure, e.g. profit brought into comprehensive income
-                sec.entries.append([v, True])
+                sec.entries.append([v, True, None])
                 sec.last_total, sec.last_total_idx = v, len(sec.entries) - 1
                 continue
             match, sign = None, 1
@@ -476,7 +488,7 @@ def cast_lines(lines, where, results, check="Casting"):
             item = ln.label or "(subtotal)"
             if not match:
                 if check == "Note casting" and ln.label and not lab.startswith("total"):
-                    sec.entries.append([v, False])            # a labelled line in a note: treat as an item
+                    sec.entries.append([v, False, (ln, key)])  # a labelled line in a note: treat as an item
                     continue
                 best = min(cands, key=lambda c: abs(c[1] - v))
                 labelled_note_total = check == "Note casting" and ln.label
@@ -487,6 +499,15 @@ def cast_lines(lines, where, results, check="Casting"):
                 match, sign = best, 1          # carry the shown figure forward in the closest structure
             else:
                 results.append(Result(check, where, item, col_name(key), v, v, True, ln.page, ln.boxes[key]))
+                # every figure inside a total that casts is footed
+                kind0, start0 = match[0], match[2]
+                inside = sec.entries if kind0 in ("running", "section") or kind0.startswith("sections") \
+                    else sec.entries[start0:]
+                for e in inside:
+                    if not e[1] and e[2] is not None:
+                        fl, fk = e[2]
+                        results.append(Result("Footed", where, fl.label or "(figure)", col_name(fk), fl.values[fk],
+                                              fl.values[fk], True, fl.page, fl.boxes[fk]))
             kind, _, start, _ = match
             newv = v * sign
             if kind == "group":
@@ -499,7 +520,7 @@ def cast_lines(lines, where, results, check="Casting"):
                 sec.entries, sec.markers = [], []
                 if kind.startswith("sections"):
                     closed = closed[:-int(kind[8:])]
-            sec.entries.append([newv, True])
+            sec.entries.append([newv, True, None])
             sec.last_total, sec.last_total_idx = newv, len(sec.entries) - 1
 
 
@@ -628,6 +649,325 @@ def prior_year(lines, prior_lines, results):
                               "" if ok else "Comparative does not agree to prior-year figure"))
 
 
+# ------------------------------------------------------------------ dates, report, notes, references
+
+MONTHS = {m: i + 1 for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july",
+                                            "august", "september", "october", "november", "december"])}
+MONTHS.update({k[:3]: v for k, v in list(MONTHS.items())})
+MONTHS["sept"] = 9
+_MON = r"(January|February|March|April|May|June|July|August|September|October|November|December|" \
+       r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept|Sep|Oct|Nov|Dec)"
+DATE_RES = [
+    (re.compile(_MON + r"\.?\s+(\d{1,2}),?\s+(\d{4})\b", re.I), "mdy"),
+    (re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"\.?,?\s+(\d{4})\b", re.I), "dmy"),
+    (re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b"), "num"),
+]
+
+
+def find_dates(text):
+    """All dates in a piece of text: [(date, start, end)]."""
+    import datetime as _dt
+    out = []
+    for rx, kind in DATE_RES:
+        for m in rx.finditer(text):
+            try:
+                if kind == "mdy":
+                    d = _dt.date(int(m.group(3)), MONTHS[m.group(1).lower()], int(m.group(2)))
+                elif kind == "dmy":
+                    d = _dt.date(int(m.group(3)), MONTHS[m.group(2).lower()], int(m.group(1)))
+                else:
+                    d = _dt.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            except (ValueError, KeyError):
+                continue
+            if not any(s <= m.start() < e for _, s, e in out):
+                out.append((d, m.start(), m.end()))
+    return sorted(out, key=lambda x: x[1])
+
+
+def row_text(ws):
+    """Row text plus the character span of each word, to map a match back to a word's position."""
+    parts, spans, pos = [], [], 0
+    for w in ws:
+        parts.append(w["text"])
+        spans.append((pos, pos + len(w["text"]), w))
+        pos += len(w["text"]) + 1
+    return " ".join(parts), spans
+
+
+def box_at(spans, end):
+    for s, e, w in spans:
+        if s < end <= e + 1:
+            return (w["x0"], w["top"], w["x1"], w["bottom"])
+    w = spans[-1][2]
+    return (w["x0"], w["top"], w["x1"], w["bottom"])
+
+
+def dstr(d):
+    return d.strftime("%d %B %Y").lstrip("0") if d else ""
+
+
+def page_rows():
+    for pno, words in enumerate(getattr(read_pdf, "page_words", [])):
+        yield pno, group_rows(words)
+
+
+def reporting_date():
+    from collections import Counter
+    c = Counter()
+    for pno, rows in page_rows():
+        if read_pdf.page_ctx.get(pno, (None, None))[1] is None:
+            continue
+        for ws in rows[:14]:
+            text, _ = row_text(ws)
+            if re.search(r"\b(as at|ended)\b", text, re.I):
+                for d, _, _ in find_dates(text):
+                    c[d] += 1
+    return c.most_common(1)[0][0] if c else None
+
+
+def short(st):
+    return (st or "").replace("Statement of ", "")
+
+
+def check_dates(results, rd):
+    if rd is None:
+        return
+    ocr = read_pdf.ocr_pages
+    for pno, rows in page_rows():
+        scope, st = read_pdf.page_ctx.get(pno, (None, None))
+        if st is None:
+            continue
+        where = f"{scope} - {short(st)}"
+        # 1. the "as at ... / for the period ended ..." heading of each statement and of the notes
+        first_fig = next((i for i, ws in enumerate(rows)
+                          if sum(1 for w in ws if is_value_token(w["text"]) and len(w["text"]) >= 5) >= 1), len(rows))
+        for i, ws in enumerate(rows[:14]):
+            text, spans = row_text(ws)
+            if not re.search(r"\b(as at|ended)\b", text, re.I) or len(text) > 110 or i >= first_fig:
+                continue
+            if st == "Notes" and not re.match(r"^\s*(for the|as at)\b", text, re.I):
+                continue
+            for d, s, e in find_dates(text):
+                ok = d == rd
+                results.append(Result("Date", where, text[:90], "Heading", dstr(d), dstr(rd),
+                                      ok if ok or pno not in ocr else None, pno, box_at(spans, e),
+                                      "" if ok else "Date differs from the reporting date"))
+        # 2. the heading over the current-period column
+        if st == "Notes":
+            continue
+        panel = split_panels(read_pdf.page_words[pno])[0]
+        prow = group_rows(panel)
+        cols = page_columns(prow)
+        if not cols:
+            continue
+        first_data = next((i for i, ws in enumerate(prow)
+                           if sum(1 for w in ws if is_value_token(w["text"]) and len(w["text"]) >= 5) >= 2), None)
+        if not first_data:
+            continue
+        cx = cols[0]
+        head = [w for ws in prow[:first_data] for w in ws if cx - 45 < w["x1"] <= cx + 8 and w["x0"] > cx - 90]
+        if not head:
+            continue
+        text, spans = row_text(head)
+        found = find_dates(text)
+        if found:
+            d, _, e = found[-1]
+            ok = d == rd
+            results.append(Result("Date", where, "Current period column heading", "Heading", dstr(d), dstr(rd),
+                                  ok if ok or pno not in ocr else None, pno, box_at(spans, e),
+                                  "" if ok else "Column is headed with a different date"))
+        else:
+            yrs = [(i, w) for i, (_, _, w) in enumerate(spans) if YEAR_RE.match(w["text"])]
+            if yrs:
+                w = yrs[-1][1]
+                ok = int(w["text"]) == rd.year
+                results.append(Result("Date", where, "Current period column heading", "Heading", w["text"],
+                                      str(rd.year), ok if ok or pno not in ocr else None, pno,
+                                      (w["x0"], w["top"], w["x1"], w["bottom"]),
+                                      "" if ok else "Column is headed with a different year"))
+
+
+def check_report(results, rd):
+    """Auditor's (review) report: refers to the reporting date; dated after the statements were authorised."""
+    if rd is None:
+        return
+    auth, auth_box = None, None
+    for pno, rows in page_rows():
+        for i, ws in enumerate(rows):
+            text, _ = row_text(ws)
+            if re.search(r"authori[sz]ed for issue", text, re.I):
+                nxt = " ".join(row_text(r)[0] for r in rows[i:i + 2])
+                ds = [d for d, _, _ in find_dates(nxt) if d > rd]
+                if ds:
+                    auth = max(ds)
+    for pno, rows in page_rows():
+        top = " ".join(row_text(ws)[0] for ws in rows[:8]).upper()
+        body = " ".join(row_text(ws)[0] for ws in rows).lower()
+        if "REPORT" not in top or ("AUDITOR" not in top and "REVIEW REPORT" not in top):
+            continue
+        if not any(k in body for k in ("conclusion", "opinion", "we have reviewed", "we have audited")):
+            continue
+        where = "Auditor's report"
+        period_hits, later = [], []
+        for ws in rows:
+            text, spans = row_text(ws)
+            for d, s, e in find_dates(text):
+                box = box_at(spans, e)
+                if d == rd:
+                    period_hits.append((d, box))
+                elif d > rd:
+                    later.append((d, box))
+        if period_hits:
+            for d, box in period_hits:
+                results.append(Result("Report", where, "Period referred to in the report", "Text", dstr(d),
+                                      dstr(rd), True, pno, box))
+        else:
+            results.append(Result("Report", where, "Period referred to in the report", "Text", "", dstr(rd), None,
+                                  pno, None, "Reporting date not found in the report - check manually"))
+        if later:
+            sign_d, sign_box = max(later, key=lambda x: x[0])
+            if auth:
+                ok = sign_d >= auth
+                results.append(Result("Report", where, "Report date vs date authorised for issue", "Text",
+                                      dstr(sign_d), f"on or after {dstr(auth)}", ok, pno, sign_box,
+                                      "" if ok else "Report is dated before the statements were authorised for issue"))
+            else:
+                results.append(Result("Report", where, "Report date after the reporting date", "Text", dstr(sign_d),
+                                      f"after {dstr(rd)}", True, pno, sign_box))
+        break
+
+
+def note_index(lines):
+    """Per scope: main note numbers, sub-note numbers and note titles."""
+    mains, subs, titles = {}, {}, {}
+    pending = None
+    for ln in lines:
+        if ln.statement != "Notes":
+            continue
+        if pending:
+            if not ln.values and ln.label and is_caps_heading(ln.label) and not ln.label[0].isdigit():
+                titles[pending] = ln.label
+            pending = None
+        if not ln.new_section:
+            continue
+        m = re.match(r"^(\d{1,2})[.,](\d{1,2})(\.\d{1,2})?", ln.label)
+        if m and SUBNOTE_HEAD_RE.match(ln.label):
+            subs.setdefault(ln.scope, set()).add(f"{m.group(1)}.{m.group(2)}{m.group(3) or ''}")
+            continue
+        m = re.match(r"^(\d{1,2})[.,]\s*(.*)$", ln.label)
+        if m:
+            n = int(m.group(1))
+            mains.setdefault(ln.scope, set()).add(n)
+            if m.group(2).strip():
+                titles[(ln.scope, n)] = m.group(2).strip()
+            else:
+                pending = (ln.scope, n)
+    return mains, subs, titles
+
+
+STOP = {"and", "the", "for", "from", "with", "other", "total", "less", "period", "year", "note", "notes",
+        "net", "secured", "unsecured", "current", "portion", "shown", "under"}
+
+
+def sig_words(t):
+    return {w for w in re.findall(r"[a-z]{4,}", t.lower()) if w not in STOP}
+
+
+def check_note_numbering(lines, results):
+    mains, _, _ = note_index(lines)
+    ocr = read_pdf.ocr_pages
+    for pno, rows in page_rows():
+        scope, st = read_pdf.page_ctx.get(pno, (None, None))
+        if st is None or st == "Notes":
+            continue
+        for ws in rows:
+            text, spans = row_text(ws)
+            m = re.search(r"notes?\s+1\s+to\s+(\d{1,3})\b", text, re.I)
+            if not m:
+                continue
+            n = int(m.group(1))
+            have = mains.get(scope, set())
+            missing = sorted(set(range(1, n + 1)) - have)
+            extra = sorted(x for x in have if x > n)
+            ok = not missing and not extra
+            detail = ""
+            if missing:
+                detail = f"Notes not found: {', '.join(map(str, missing))}"
+            if extra:
+                detail += (" " if detail else "") + f"Notes beyond {n}: {', '.join(map(str, extra))}"
+            scanned = any(l.ocr for l in lines if l.scope == scope and l.statement == "Notes")
+            results.append(Result("Note numbering", f"{scope} - {short(st)}", f"'The annexed notes 1 to {n}'",
+                                  "Text", n, max(have) if have else None,
+                                  ok if ok or not scanned else None, pno, box_at(spans, m.end()),
+                                  detail + (" (scanned notes - a heading may have been misread)"
+                                            if not ok and scanned else "")))
+
+
+def check_note_references(lines, results):
+    """Face statements: the referenced note exists and its title matches the caption."""
+    mains, subs, titles = note_index(lines)
+    ocr = read_pdf.ocr_pages
+    for ln in lines:
+        if ln.statement == "Notes" or not ln.note_ref or not ln.note_ref_box:
+            continue
+        where = f"{ln.scope} - {short(ln.statement)}"
+        n = int(re.match(r"\d+", ln.note_ref).group())
+        title = titles.get((ln.scope, n))
+        if n not in mains.get(ln.scope, set()):
+            results.append(Result("Note reference", where, ln.label, "Note", ln.note_ref, None,
+                                  None if ln.page in ocr else False, ln.page, ln.note_ref_box,
+                                  f"Note {n} does not exist"))
+            continue
+        ok = bool(sig_words(ln.label) & sig_words(title or ""))
+        results.append(Result("Note reference", where, ln.label, "Note", ln.note_ref, title, ok or None,
+                              ln.page, ln.note_ref_box,
+                              "" if ok else f"Note {n} is titled '{title}' - check the reference is right"))
+
+
+_NREF = r"\d{1,2}(?:\.\d{1,2}){0,2}(?![\d,])"
+INTER_RE = re.compile(r"\bnotes?\s+(" + _NREF + r"(?:\s*(?:&|and|,)\s*" + _NREF + r")*)(?!\s*to\s)", re.I)
+
+
+def check_inter_note_refs(lines, results):
+    mains, subs, _ = note_index(lines)
+    ocr = read_pdf.ocr_pages
+
+    def exists(scope, ref):
+        if "." in ref:
+            return ref in subs.get(scope, set())
+        return int(ref) in mains.get(scope, set())
+
+    def record(scope, pno, where, item, ref, box):
+        ok = exists(scope, ref)
+        top = max(mains.get(scope, {0}) or {0})
+        main = int(ref.split(".")[0])
+        status_ = True if ok else (None if pno in ocr or main > top or main in mains.get(scope, set()) else False)
+        results.append(Result("Inter-note reference", where, item, "Reference", ref, ref if ok else None, status_,
+                              pno, box, "" if ok else
+                              (f"Note {ref} not found" + (" - may be a sub-paragraph without a heading, check"
+                                                          if status_ is None else ""))))
+
+    # references written in the text ("as detailed in note 7.1")
+    for pno, rows in page_rows():
+        scope, st = read_pdf.page_ctx.get(pno, (None, None))
+        if st is None:
+            continue
+        for ws in rows:
+            text, spans = row_text(ws)
+            for m in INTER_RE.finditer(text):
+                if re.search(r"annual|consolidated financial statements of|ias|ifrs", text[max(0, m.start() - 40):m.end() + 60], re.I) \
+                        and "these" not in text[m.end():m.end() + 30].lower():
+                    continue
+                for rm in re.finditer(r"\d{1,2}(?:\.\d{1,2}){0,2}", m.group(1)):
+                    ref = rm.group().rstrip(".")
+                    end = m.start(1) + rm.end()
+                    record(scope, pno, f"{scope} - {short(st)}", text[:80], ref, box_at(spans, end))
+    # note numbers in the Note column inside notes (e.g. "Conventional borrowings  5.1")
+    for ln in lines:
+        if ln.statement == "Notes" and ln.note_ref and ln.note_ref_box:
+            record(ln.scope, ln.page, f"{ln.scope} - Note {ln.note_no}", ln.label, ln.note_ref, ln.note_ref_box)
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
     results = []
@@ -641,8 +981,18 @@ def run(current, prior=None):
     balance_check(lines, results)
     cross_cast_soce(lines, results)
     note_ties(lines, results)
+    check_note_references(lines, results)
+    check_inter_note_refs(lines, results)
+    check_note_numbering(lines, results)
+    rd = reporting_date()
+    run.reporting_date = rd
+    check_dates(results, rd)
+    check_report(results, rd)
     if prior:
-        prior_year(lines, read_pdf(prior), results)
+        saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages)
+        prior_lines = read_pdf(prior)
+        read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
+        prior_year(lines, prior_lines, results)
     ocr = getattr(read_pdf, "ocr_pages", set())
     for r in results:
         if r.page in ocr and r.ok is not True:
@@ -653,70 +1003,205 @@ def run(current, prior=None):
 
 # ------------------------------------------------------------------ outputs
 
-CODES = {"Casting": "C", "Cross-cast": "X", "Balance": "B", "Note casting": "NC", "Note tie": "N",
-         "Prior year": "PY"}
+CHECKS = [
+    ("Casting", "C", "Cast", "Total or subtotal agrees to the figures above it"),
+    ("Footed", "F", "Footed", "Figure is included in a total that casts"),
+    ("Cross-cast", "X", "Cross-cast", "Row total agrees to the columns across (equity statement)"),
+    ("Balance", "B", "Balances", "Total assets agree to total equity and liabilities"),
+    ("Note casting", "NC", "Note cast", "Figures inside the note add up to its subtotals and totals"),
+    ("Note tie", "N", "Agreed to note", "Figure on the statement agrees to the note"),
+    ("Note reference", "NR", "Note reference", "Referenced note exists and its title matches the caption"),
+    ("Inter-note reference", "IR", "Inter-note reference", "Note or sub-note referred to exists"),
+    ("Prior year", "PY", "Agreed to prior year", "Comparative agrees to last year's financial statements"),
+    ("Date", "D", "Date", "Date agrees to the reporting date"),
+    ("Report", "R", "Auditor's report", "Report refers to the reporting date and is dated after authorisation"),
+    ("Note numbering", "NN", "Note numbering", "Notes are complete and match 'the annexed notes 1 to N'"),
+]
+CODES = {name: code for name, code, _, _ in CHECKS}
 
 
 def status(r):
     return "Agrees" if r.ok else ("Review" if r.ok is None else "Exception")
 
 
+def summary_rows(results):
+    out = []
+    for name, code, title, meaning in CHECKS:
+        rs = [r for r in results if r.check == name]
+        out.append((code, title, meaning, len(rs), sum(r.ok is True for r in rs), sum(r.ok is False for r in rs),
+                    sum(r.ok is None for r in rs)))
+    return out
+
+
 def write_excel(results, path, source):
     wb = Workbook()
     head_fill = PatternFill("solid", fgColor="1F3864")
     fills = {"Exception": PatternFill("solid", fgColor="FDE2E1"), "Review": PatternFill("solid", fgColor="FFF4CE")}
-    headers = ["#", "Status", "Check", "Where", "Line item", "Column", "Shown", "Expected", "Difference",
+    headers = ["#", "Status", "Code", "Check", "Where", "Line item", "Column", "Shown", "Expected", "Difference",
                "Page", "Comment"]
+
+    def head(ws):
+        for c in ws[ws.max_row]:
+            c.font, c.fill = Font(bold=True, color="FFFFFF"), head_fill
 
     def sheet(ws, rows):
         ws.append(headers)
-        for c in ws[1]:
-            c.font, c.fill = Font(bold=True, color="FFFFFF"), head_fill
+        head(ws)
         for i, r in enumerate(rows, 1):
             st = status(r)
-            ws.append([i, st, r.check, r.where, r.item, r.col, r.shown, r.expected, r.diff, r.page + 1,
-                       r.detail])
+            ws.append([i, st, CODES[r.check], r.check, r.where, r.item, r.col, r.shown, r.expected, r.diff,
+                       r.page + 1, r.detail])
             if st in fills:
                 for c in ws[ws.max_row]:
                     c.fill = fills[st]
-        for col, w in zip("ABCDEFGHIJK", (5, 10, 13, 32, 46, 13, 16, 16, 13, 6, 46)):
+        for col, w in zip("ABCDEFGHIJKL", (5, 10, 6, 18, 30, 44, 13, 16, 16, 13, 6, 50)):
             ws.column_dimensions[col].width = w
-        for row in ws.iter_rows(min_row=2, min_col=7, max_col=9):
+        for row in ws.iter_rows(min_row=2, min_col=8, max_col=10):
             for c in row:
-                c.number_format = '#,##0.##;(#,##0.##);"-"'
+                if isinstance(c.value, (int, float)):
+                    c.number_format = '#,##0.##;(#,##0.##);"-"'
         ws.freeze_panes = "A2"
 
     s = wb.active
     s.title = "Summary"
-    s.append(["FS tie-out report (prototype v0.4)"])
+    s.append(["Financial statement tie-out report"])
     s["A1"].font = Font(bold=True, size=14)
+    rd = getattr(run, "reporting_date", None)
+    ocr = sorted(p + 1 for p in getattr(read_pdf, "ocr_pages", set()))
     s.append(["File checked", Path(source).name])
+    s.append(["Reporting date", dstr(rd) if rd else "Not found"])
     s.append(["Checks run", len(results)])
     s.append(["Exceptions", sum(r.ok is False for r in results)])
-    s.append(["To review manually", sum(r.ok is None for r in results)])
-    ocr = sorted(p + 1 for p in getattr(read_pdf, "ocr_pages", set()))
+    s.append(["To review", sum(r.ok is None for r in results)])
     s.append(["Scanned pages read by OCR", ", ".join(map(str, ocr)) if ocr else "None"])
     s.append([])
-    s.append(["Check", "Run", "Agrees", "Exceptions", "Review"])
-    for c in s[8]:
-        c.font = Font(bold=True)
-    for name in CODES:
-        rs = [r for r in results if r.check == name]
-        s.append([name, len(rs), sum(r.ok is True for r in rs), sum(r.ok is False for r in rs),
-                  sum(r.ok is None for r in rs)])
-    s.append([])
-    s.append(["Tickmarks: green tick = agrees, red cross = exception, amber ? = review manually. "
-              "Codes: C casting, X cross-cast, B balance, NC note casting, N note tie, PY prior year."])
-    for col, w in zip("ABCDE", (26, 30, 10, 12, 10)):
+    s.append(["Code", "Check", "What it confirms", "Run", "Agrees", "Exceptions", "Review"])
+    head(s)
+    for row in summary_rows(results):
+        s.append(list(row))
+    for col, w in zip("ABCDEFG", (26, 22, 62, 8, 9, 11, 9)):
         s.column_dimensions[col].width = w
     sheet(wb.create_sheet("Exceptions"), [r for r in results if r.ok is not True])
     sheet(wb.create_sheet("All checks"), results)
+    lg = wb.create_sheet("Legend")
+    lg.append(["Mark", "Meaning"])
+    head(lg)
+    for m, t in (("Green tick", "Agrees"), ("Red cross and box", "Exception - figure or reference does not agree"),
+                 ("Amber ?", "Review - could not be confirmed automatically (for example a scanned page)")):
+        lg.append([m, t])
+    lg.append([])
+    lg.append(["Code", "Tickmark", "What it confirms"])
+    head(lg)
+    for name, code, title, meaning in CHECKS:
+        lg.append([code, title, meaning])
+    for col, w in zip("ABC", (18, 24, 70)):
+        lg.column_dimensions[col].width = w
     wb.save(path)
 
 
-def write_marked_pdf(src, results, path):
+GREEN, RED, AMBER = Color(0.1, 0.55, 0.2), Color(0.85, 0.1, 0.1), Color(0.85, 0.55, 0.0)
+INK, GREY = Color(0.1, 0.12, 0.18), Color(0.45, 0.47, 0.52)
+
+
+def draw_mark(c, x, y, ok, code, size=1.0):
+    col = GREEN if ok else (AMBER if ok is None else RED)
+    c.setStrokeColor(col)
+    c.setFillColor(col)
+    c.setLineWidth(0.8 * size)
+    if ok:
+        c.lines([(x, y + 2.2 * size, x + 1.5 * size, y + 0.8 * size),
+                 (x + 1.5 * size, y + 0.8 * size, x + 4.5 * size, y + 4.5 * size)])
+    elif ok is None:
+        c.setFont("Helvetica-Bold", 5 * size)
+        c.drawString(x + 0.5 * size, y + 0.5 * size, "?")
+    else:
+        c.lines([(x, y + 0.8 * size, x + 3.8 * size, y + 4.6 * size),
+                 (x, y + 4.6 * size, x + 3.8 * size, y + 0.8 * size)])
+    c.setFont("Helvetica-Bold", 3.8 * size)
+    c.drawString(x + 5 * size, y + 1 * size, code)
+
+
+def legend_pages(path, results, source, size):
+    """A legend and summary page (or two) to append to the tickmarked PDF."""
+    w, h = size
+    c = canvas.Canvas(str(path), pagesize=(w, h))
+    m = 40
+    y = h - m
+
+    def line(txt, font="Helvetica", sz=9, col=INK, dx=0):
+        nonlocal y
+        c.setFont(font, sz)
+        c.setFillColor(col)
+        c.drawString(m + dx, y, txt)
+        y -= sz + 5
+
+    line("Financial statement tie-out - legend and summary", "Helvetica-Bold", 14)
+    rd = getattr(run, "reporting_date", None)
+    ocr = sorted(p + 1 for p in getattr(read_pdf, "ocr_pages", set()))
+    line(f"File: {Path(source).name}", sz=8.5, col=GREY)
+    line(f"Reporting date: {dstr(rd) if rd else 'not found'}    Checks run: {len(results)}    "
+         f"Exceptions: {sum(r.ok is False for r in results)}    To review: {sum(r.ok is None for r in results)}",
+         sz=8.5, col=GREY)
+    if ocr:
+        line(f"Scanned pages read by OCR: {', '.join(map(str, ocr))} - confirm any exceptions on these pages.",
+             sz=8.5, col=GREY)
+    y -= 6
+    line("Marks", "Helvetica-Bold", 10.5)
+    for ok, txt in ((True, "Agrees"), (False, "Exception - does not agree (figure boxed in red)"),
+                    (None, "Review - could not be confirmed automatically")):
+        draw_mark(c, m + 2, y - 1, ok, "", size=1.6)
+        c.setFillColor(INK)
+        c.setFont("Helvetica", 9)
+        c.drawString(m + 18, y, txt)
+        y -= 15
+    y -= 6
+    line("Tickmark codes", "Helvetica-Bold", 10.5)
+    cols = [m, m + 34, m + 140, w - m - 150, w - m - 108, w - m - 58]
+    c.setFont("Helvetica-Bold", 8)
+    c.setFillColor(GREY)
+    for x, t in zip(cols, ("Code", "Tickmark", "What it confirms", "Run", "Agrees", "Exc. / Review")):
+        c.drawString(x, y, t)
+    y -= 13
+    for code, title, meaning, n, ag, ex, rv in summary_rows(results):
+        draw_mark(c, cols[0], y - 1, True, code, size=1.5)
+        c.setFillColor(INK)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawString(cols[1], y, title)
+        c.setFont("Helvetica", 8)
+        c.setFont("Helvetica", 7.6)
+        c.drawString(cols[2], y, meaning[:75])
+        c.drawRightString(cols[3] + 18, y, str(n))
+        c.drawRightString(cols[4] + 26, y, str(ag))
+        c.setFillColor(RED if ex else INK)
+        c.drawRightString(cols[5] + 20, y, f"{ex} / {rv}")
+        y -= 14
+    y -= 8
+    issues = [r for r in results if r.ok is not True]
+    line("Exceptions and items to review" + (" (first 25 - full list in the Excel report)" if len(issues) > 25 else ""),
+         "Helvetica-Bold", 10.5)
+    if not issues:
+        line("None.", sz=9)
+    for r in issues[:25]:
+        if y < m + 20:
+            c.showPage()
+            y = h - m
+        draw_mark(c, m, y - 1, r.ok, CODES[r.check], size=1.3)
+        c.setFillColor(INK)
+        c.setFont("Helvetica", 7.6)
+        txt = f"p{r.page + 1}  {r.where} | {r.item[:48]} | shown {fmt(r.shown) if not isinstance(r.shown, str) else r.shown}"
+        if r.expected not in (None, ""):
+            txt += f", expected {fmt(r.expected) if not isinstance(r.expected, str) else r.expected}"
+        c.drawString(m + 22, y, txt[:150])
+        y -= 10
+        if r.detail:
+            c.setFillColor(GREY)
+            c.drawString(m + 22, y, r.detail[:150])
+            y -= 11
+    c.save()
+
+
+def write_marked_pdf(src, results, path, source_name=None):
     writer = PdfWriter(clone_from=src)          # pages belong to the writer before they are stamped
-    green, red, amber = Color(0.1, 0.55, 0.2), Color(0.85, 0.1, 0.1), Color(0.85, 0.55, 0.0)
     by_page = {}
     for r in results:
         if r.box:
@@ -728,31 +1213,37 @@ def write_marked_pdf(src, results, path):
             continue
         w, h = float(page.mediabox.width), float(page.mediabox.height)
         c = canvas.Canvas(str(tmp), pagesize=(w, h))
-        slots = {}
-        for r in marks:
-            x0, top, x1, bottom = r.box
-            k = (round(x1), round(top))
-            n = slots.get(k, 0)
-            slots[k] = n + 1
-            x, y = x1 + 1.5, h - bottom + 0.5 + n * 5.5
-            col = green if r.ok else (amber if r.ok is None else red)
-            c.setStrokeColor(col)
-            c.setFillColor(col)
-            c.setLineWidth(0.8)
-            if r.ok:
-                c.lines([(x, y + 2.2, x + 1.5, y + 0.8), (x + 1.5, y + 0.8, x + 4.5, y + 4.5)])
-            elif r.ok is None:
-                c.setFont("Helvetica-Bold", 5)
-                c.drawString(x + 0.5, y + 0.5, "?")
+        groups = {}
+        for r in marks:                                   # all checks on one figure share one mark
+            k = (round(r.box[2]), round(r.box[1]))
+            groups.setdefault(k, []).append(r)
+        for rs_ in groups.values():
+            x0, top, x1, bottom = rs_[0].box
+            if any(r.ok is False for r in rs_):
+                ok = False
+            elif any(r.ok is None for r in rs_):
+                ok = None
             else:
-                c.lines([(x, y + 0.8, x + 3.8, y + 4.6), (x, y + 4.6, x + 3.8, y + 0.8)])
-            c.setFont("Helvetica-Bold", 3.6)
-            c.drawString(x + 5, y + 1, CODES[r.check])
-            if r.ok is not True:
+                ok = True
+            order = sorted(rs_, key=lambda r: (r.ok is True, r.ok is None))       # problems first
+            codes = []
+            for r in order:
+                if CODES[r.check] not in codes:
+                    codes.append(CODES[r.check])
+            draw_mark(c, x1 + 1.5, h - bottom + 0.5, ok, "\u00b7".join(codes))
+            if ok is not True:
+                c.setStrokeColor(RED if ok is False else AMBER)
                 c.setLineWidth(0.6)
                 c.rect(x0 - 1.2, h - bottom - 1.2, x1 - x0 + 2.4, bottom - top + 2.4, stroke=1, fill=0)
         c.save()
         page.merge_page(PdfReader(str(tmp)).pages[0])
+    first = writer.pages[0]
+    size = (float(first.mediabox.width), float(first.mediabox.height))
+    if size[0] > size[1]:
+        size = (595.0, 842.0)
+    legend_pages(tmp, results, source_name or src, size)
+    for pg in PdfReader(str(tmp)).pages:
+        writer.add_page(pg)
     tmp.unlink(missing_ok=True)
     with open(path, "wb") as f:
         writer.write(f)
@@ -769,7 +1260,7 @@ def main():
     results, _ = run(a.current, a.prior)
     stem = Path(a.current).stem
     write_excel(results, out / f"{stem}_tieout_report.xlsx", a.current)
-    write_marked_pdf(a.current, results, out / f"{stem}_tickmarked.pdf")
+    write_marked_pdf(a.current, results, out / f"{stem}_tickmarked.pdf", a.current)
     exc = [r for r in results if r.ok is False]
     rev = [r for r in results if r.ok is None]
     print(f"{len(results)} checks run: {len(results) - len(exc) - len(rev)} agree, {len(exc)} exceptions, "

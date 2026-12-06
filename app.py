@@ -80,7 +80,7 @@ def run_tieout(current_file, prior_file):
         stem = Path(current_file.name).stem
         xlsx, marked = tmp / f"{stem}_tieout_report.xlsx", tmp / f"{stem}_tickmarked.pdf"
         tieout.write_excel(results, xlsx, current_file.name)
-        tieout.write_marked_pdf(str(cur), results, marked)
+        tieout.write_marked_pdf(str(cur), results, marked, current_file.name)
         return results, pages, xlsx.read_bytes(), marked.read_bytes()
     # the temporary folder, uploads and outputs are deleted when the block ends
 

@@ -11,6 +11,8 @@ def mutated(path):
         if l.scope=='Consolidated' and l.statement=='Statement of financial position' and l.label=='Short term investments': l.values[0] += 7
         if l.scope=='Company' and l.statement=='Statement of changes in equity' and l.label.startswith('Final dividend 2025'): l.values[max(l.values)] -= 1000
     return ls
+for attr in ('ocr_pages', 'page_words', 'page_ctx'):
+    setattr(mutated, attr, getattr(tieout.read_pdf, attr))
 tieout.read_pdf = mutated
 rs, _ = tieout.run('x')
 for r in rs:
