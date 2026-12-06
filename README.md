@@ -61,6 +61,14 @@ cash, 2024 closing cash, intangibles note (695 vs 630) and its tie to the balanc
 (960 vs 940) and its tie to the balance sheet, and the comparatives that differ from the FY2024 file.
 Result with prior year: 217 checks, 166 agree, 51 exceptions, all of them planted. Where statements carry no note numbers, note tables are tied to statement lines by caption.
 
+**Sutlej Agro Fertilizers (fictitious, `make_sutlej_samples.py`):** a half-yearly report in a PSX-listed
+fertilizer company's layout (quarter and half-year P&L, equity statement, cash flow with cash-equivalents
+breakdown, 21 notes, review report) with the audited annual report as the prior year. 18 realistic errors
+planted (late adjustment not flowed through, transpositions, undisclosed reclassification, renumbered notes,
+review report copied from last year, wrong dates). Result: 486 checks, 30 exceptions, 0 false exceptions.
+15 of the 18 errors are caught; EPS, the cash flow working's opening profit and narrative figures in the
+directors' review are not checked yet.
+
 **Planted-error test** (`python test_planted_errors.py path/to/FFC.pdf`): six errors planted in the FFC figures
 (a balance sheet line, a P&L subtotal, a note movement, a cash flow line, a face-to-note difference,
 an equity row). All six are caught.

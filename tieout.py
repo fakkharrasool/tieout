@@ -98,6 +98,10 @@ class Line:
         letters = re.sub(r"[^A-Za-z]", "", self.label)
         if letters and letters.isupper() and len(letters) > 3:
             return True
+        if re.match(r"other comprehensive .*net of tax", lab):
+            return True                       # OCI subtotal: "Other comprehensive income - net of tax"
+        if re.match(r"(less:?\s*)?closing (stock|inventor)", lab):
+            return False                      # "Closing stock of finished goods" is a deduction, not a total
         return lab.startswith(TOTAL_WORDS)
 
 
@@ -689,7 +693,14 @@ def note_ties(lines, results):
             continue
         note_lines = notes.get((ln.scope, n))
         where = f"{ln.scope} - {ln.statement.replace('Statement of ', '')}"
+        # the note may cover fewer periods than the face (e.g. six-month note, P&L with quarter columns):
+        # then columns the note does not cover are skipped, as long as at least one column ties
+        narrow = bool(note_lines) and len(ln.values) > max(len(nl.values) for nl in note_lines)
+        tied = {k for k, v in ln.values.items() if note_lines and
+                any(abs(abs(x) - abs(v)) <= TOL for nl in note_lines for x in nl.values.values())}
         for k, v in ln.values.items():
+            if narrow and tied and k not in tied:
+                continue
             if v == 0:
                 continue
             if not note_lines:
@@ -715,9 +726,10 @@ def norm(label):
     return re.sub(r"[^a-z ]", "", label.lower()).strip()
 
 
-def prior_year(lines, prior_lines, results):
+def prior_year(lines, prior_lines, results, same_period=True):
     """Comparatives (second column) agree to last year's current-year column. Statements are matched by
-    caption; note tables by note title, table title, caption and position."""
+    caption; note tables by note title, table title, caption and position. When one file is interim and the
+    other annual, only balance sheet figures share a date, so flows (P&L, cash flow) are not compared."""
     def keyed(ls):
         out, seen = {}, {}
         for l in ls:
@@ -735,6 +747,8 @@ def prior_year(lines, prior_lines, results):
     prior = keyed(prior_lines)
     for k, ln in keyed(lines).items():
         if len(ln.values) != 2 or (ln.statement == "Notes" and not ln.table_years):
+            continue
+        if not same_period and ln.statement != "Statement of financial position":
             continue
         k_py = sorted(ln.values)[1]
         v = ln.values[k_py]
@@ -923,6 +937,19 @@ def check_report(results, rd):
                     period_hits.append((d, box))
                 elif d > rd:
                     later.append((d, box))
+        prev = ""
+        for ws in rows:
+            text, spans = row_text(ws)
+            for d, st_, e in find_dates(text):
+                before = (prev + " " + text[:st_]).lower()[-40:]
+                if (d != rd and d.year != rd.year and (d.month, d.day) == (rd.month, rd.day)
+                        and re.search(r"(ended|as at|as of)\s*$", before)
+                        and not re.search(r"audited by|reviewed by|another|predecessor|comparative|corresponding",
+                                          (prev + " " + text).lower())):
+                    results.append(Result("Report", where, "Period referred to in the report", "Text", dstr(d),
+                                          dstr(rd), False, pno, box_at(spans, e),
+                                          "Report refers to a different period end - copied from last year?"))
+            prev = text
         if period_hits:
             for d, box in period_hits:
                 results.append(Result("Report", where, "Period referred to in the report", "Text", dstr(d),
@@ -1025,9 +1052,17 @@ def check_note_references(lines, results):
                                   f"Note {n} does not exist"))
             continue
         ok = bool(sig_words(ln.label) & sig_words(title or ""))
-        results.append(Result("Note reference", where, ln.label, "Note", ln.note_ref, title, ok or None,
-                              ln.page, ln.note_ref_box,
-                              "" if ok else f"Note {n} is titled '{title}' - check the reference is right"))
+        wrong = False                          # unrelated title and none of the figures are in that note
+        if not ok and ln.values:
+            wrong = not any(abs(abs(x) - abs(v)) <= TOL for nl in lines
+                            if nl.statement == "Notes" and nl.scope == ln.scope and nl.note_no == n
+                            for x in nl.values.values() for v in ln.values.values() if v)
+        results.append(Result("Note reference", where, ln.label, "Note", ln.note_ref, title,
+                              True if ok else (False if wrong and ln.page not in ocr else None), ln.page,
+                              ln.note_ref_box,
+                              "" if ok else f"Note {n} is titled '{title}'" + (
+                                  " and does not contain this figure - the reference looks wrong" if wrong
+                                  else " - check the reference is right")))
 
 
 _NREF = r"\d{1,2}(?:\.\d{1,2}){0,2}(?![\d,])"
@@ -1048,6 +1083,13 @@ def check_inter_note_refs(lines, results):
         top = max(mains.get(scope, {0}) or {0})
         main = int(ref.split(".")[0])
         status_ = True if ok else (None if pno in ocr or main > top or main in mains.get(scope, set()) else False)
+        letters = re.findall(r"[^\W\d_]", item or "")
+        latin = not letters or sum(c.isascii() for c in letters) >= 0.6 * len(letters)
+        if status_ is None and latin and pno not in ocr and ref.count(".") == 1 and main in mains.get(scope, set()):
+            sib = [int(x.split(".")[1]) for x in subs.get(scope, set()) if x.count(".") == 1 and
+                   x.split(".")[0] == str(main)]
+            if sib and int(ref.split(".")[1]) > max(sib):
+                status_ = False            # note 6 has 6.1 and 6.2 only - "note 6.3" cannot be right
         results.append(Result("Inter-note reference", where, item, "Reference", ref, ref if ok else None, status_,
                               pno, box, "" if ok else
                               (f"Note {ref} not found" + (" - may be a sub-paragraph without a heading, check"
@@ -1060,6 +1102,9 @@ def check_inter_note_refs(lines, results):
             continue
         for ws in rows:
             text, spans = row_text(ws)
+            letters = re.findall(r"[^\W\d_]", text)
+            if letters and sum(c.isascii() for c in letters) < 0.6 * len(letters):
+                continue                       # Urdu / other-script text (e.g. directors' review in Urdu)
             for m in INTER_RE.finditer(text):
                 if re.search(r"annual|consolidated financial statements of|ias|ifrs", text[max(0, m.start() - 40):m.end() + 60], re.I) \
                         and "these" not in text[m.end():m.end() + 30].lower():
@@ -1118,6 +1163,12 @@ def caption_ties(lines, results):
                                       "" if ok else together + f"does not agree to note {n} ({title}) total of {fmt(v)}"))
 
 
+def is_interim():
+    """True when the page headings of the file just read describe an interim period."""
+    heads = " ".join(" ".join(w["text"] for w in ws) for _, rows in page_rows() for ws in rows[:12]).lower()
+    return bool(re.search(r"\b(six|three|nine) months?|half[- ]year|interim|quarter", heads))
+
+
 LINK_RE = re.compile(r"\b(profit|loss|comprehensive income|operating|cash and cash equivalents|cash at)\b", re.I)
 
 
@@ -1129,8 +1180,7 @@ def statement_links(lines, results):
             and l.values and l.label]
     # interim reports: the balance sheet comparative is the last year-end, the flows' comparative the prior
     # period, so only the current column can be compared with the balance sheet
-    heads = " ".join(" ".join(w["text"] for w in ws) for _, rows in page_rows() for ws in rows[:12]).lower()
-    interim = bool(re.search(r"\b(six|three|nine) months?|half[- ]year|interim|quarter", heads))
+    interim = is_interim()
     for scope in {l.scope for l in prim}:
         sl = [l for l in prim if l.scope == scope]
         seen = set()
@@ -1196,9 +1246,11 @@ def run(current, prior=None):
     check_report(results, rd)
     if prior:
         saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages)
+        cur_interim = is_interim()
         prior_lines = read_pdf(prior)
+        same_period = is_interim() == cur_interim
         read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
-        prior_year(lines, prior_lines, results)
+        prior_year(lines, prior_lines, results, same_period)
     ocr = getattr(read_pdf, "ocr_pages", set())
     for r in results:
         if r.page in ocr and r.ok is not True:
