@@ -46,7 +46,8 @@ QUEUE = []
 
 def users():
     raw = os.environ.get("TIEOUT_USERS", "")
-    u = {k.strip().lower(): v.strip() for k, v in (p.split(":", 1) for p in raw.split(",") if ":" in p)}
+    clean = lambda x: x.strip().strip("\"'").strip()  # tolerate quotes and spaces typed around values
+    u = {clean(k).lower(): clean(v) for k, v in (p.split(":", 1) for p in raw.split(",") if ":" in p)}
     return u or {"demo": "demo"}
 
 
