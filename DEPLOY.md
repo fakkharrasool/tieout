@@ -1,0 +1,30 @@
+# Putting the TieOut portal online
+
+## Option A - free private demo (about 30 minutes)
+Good for showing firms the tool with public statements. Not for real client files (see Option B).
+
+1. Create a free GitHub account (github.com) and a new **private** repository called `tieout`.
+2. Upload these files to it: `app.py`, `tieout.py`, `requirements.txt`, `.streamlit/config.toml`, `.gitignore`.
+   Leave out `samples/`, `output*/` and `usage_log.csv`.
+3. Go to share.streamlit.io, sign in with GitHub, click **Create app**, pick the `tieout` repository and `app.py`.
+4. Under **Advanced settings > Secrets**, paste the logins (one line per firm):
+   ```
+   [users]
+   firm_one = "a-long-password"
+   firm_two = "another-long-password"
+   ```
+5. Click **Deploy**. You get a web address like `https://tieout.streamlit.app` to share with pilot firms.
+
+## Option B - your own server (for real client files)
+Firms will want their data on a server you control, with a contract behind it.
+1. Rent a small cloud server (DigitalOcean, Hetzner or AWS, roughly $6-12 a month).
+2. Install Python, copy the files, run `pip install -r requirements.txt`.
+3. Set logins with `export PORTAL_USERS="firm_one:password1,firm_two:password2"`.
+4. Run `streamlit run app.py --server.port 8501` behind a web server with HTTPS (for example Caddy) on your own domain.
+A developer can do this in an afternoon; ask them to add automatic restarts and backups of `usage_log.csv`.
+
+## Running it on your own computer
+`pip install -r requirements.txt` then `streamlit run app.py` and open http://localhost:8501 (login demo / demo).
+
+## What the basic version does not have yet
+Self sign-up, password reset, payments, per-user accounts inside a firm, and scanned-PDF support.
