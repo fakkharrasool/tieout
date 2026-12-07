@@ -53,6 +53,8 @@ PLANTED = [
     ("E17", "Cash flow, cash and cash equivalents: cash and bank balances typed 4,876,415 (balance sheet "
            "4,786,415); the total was computed from the right figure.", "S + C"),
     ("E18", "Directors' review still quotes profit after tax of Rs 21.54 billion.", "not caught - gap"),
+    ("E19", "Note 1 says the authorised share capital is disclosed in note 5; note 5 is long term borrowings "
+            "(share capital is note 4).", "IR"),
     ("T1", "Trap (should NOT be an exception): note 10 items add to 38,650,001 against a total of 38,650,000 "
            "(rounding).", "no exception"),
     ("T2", "Trap: the P&L and cash flow comparatives are for six months, the prior file is a full year - they "
@@ -714,7 +716,8 @@ def notes_interim(d, a, l, p, tax, profit, pbt, pbt_ft, cf):
     d.para("1.1  Sutlej Agro Fertilizers Limited (the Company) is a public company incorporated in Pakistan under the "
            "Companies Act, 2017 and its shares are listed on the Pakistan Stock Exchange. The principal activity of "
            "the Company is manufacturing, purchasing and marketing of fertilizers and chemicals. The registered "
-           "office of the Company is situated in Lahore (all details fictitious).", x=52, width=320)
+           "office of the Company is situated in Lahore (all details fictitious). Details of the authorised share "
+           "capital are disclosed in note 5.", x=52, width=320)                                       # E19
     d.note_head("2.", "STATEMENT OF COMPLIANCE")
     d.para("These condensed interim financial statements have been prepared in accordance with the accounting and "
            "reporting standards as applicable in Pakistan for interim financial reporting, comprising IAS 34, "
