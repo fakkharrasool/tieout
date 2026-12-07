@@ -90,7 +90,7 @@ class Line:
 
     @property
     def is_total(self):
-        if not self.values:
+        if not self.values or getattr(self, "force_item", False):
             return False
         lab = self.label.strip().lower()
         if not lab:
@@ -282,7 +282,8 @@ page_columns.edge = "x1"
 
 STMT_RE = re.compile(r"^(\d{1,2}\.\s+)?(consolidated |company |group |separate )?(condensed )?(interim )?"
                      r"(statement of (financial position|comprehensive income|profit or loss( and other comprehensive"
-                     r" income)?|changes in equity|cash flows?)|balance sheet|income statement)\b", re.I)
+                     r" income)?|changes in (shareholders'?|members'? )?equity|cash flows?)|balance sheet|"
+                     r"income statement|profit and loss account|cash flows?( statement)?|equity statement)\s*$", re.I)
 
 
 def title_of(text, loose=False):
@@ -298,10 +299,11 @@ def title_of(text, loose=False):
     if not letters or not letters.isupper():
         return None
     t = text.upper()
-    scope = "Consolidated" if "CONSOLIDATED" in t else "Company"
+    scope = "Consolidated" if "CONSOLIDATED" in t or t.strip().startswith("GROUP ") else "Company"
     if "NOTES TO THE" in t:
         return scope, "Notes"
-    if "STATEMENT" not in t and "BALANCE SHEET" not in t and "ACCOUNT" not in t:
+    if "STATEMENT" not in t and "BALANCE SHEET" not in t and "ACCOUNT" not in t and not \
+            re.fullmatch(r"\s*((GROUP|COMPANY|CONSOLIDATED) )?CASH FLOWS?\s*", t):
         return None
     if "FINANCIAL POSITION" in t or "BALANCE SHEET" in t:
         return scope, "Statement of financial position"
@@ -309,11 +311,80 @@ def title_of(text, loose=False):
         return scope, "Statement of comprehensive income"
     if "PROFIT OR LOSS" in t or "PROFIT AND LOSS" in t or "INCOME STATEMENT" in t:
         return scope, "Statement of profit or loss"
-    if "CHANGES IN EQUITY" in t:
+    if "CHANGES IN EQUITY" in t or "EQUITY STATEMENT" in t or re.search(r"CHANGES IN \w+'? EQUITY", t):
         return scope, "Statement of changes in equity"
     if "CASH FLOW" in t:
         return scope, "Statement of cash flows"
     return None
+
+
+MONTHS_RE = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+
+
+def merge_spilled_pages(pages_words, widths, ocr_pages):
+    """A spreadsheet printed too wide puts the comparative column on later pages: those pages hold only figures
+    (and the repeated title), on the same rows as a main page. Printing runs 'down, then over', so a run of m
+    spilled pages belongs to the m main pages before it. Each is joined onto its main page, to the right.
+    Returns {main page: (spilled page, x offset, first joined x)}."""
+    def figures_only(p):
+        ws = pages_words[p]
+        if p in ocr_pages or not ws:
+            return False
+        inside = [w for w in ws if w["x0"] >= 0 and w["x1"] <= widths[p] + 1]
+        words = [w for w in inside if not re.fullmatch(r"(note|gbp|£?'?000|£000|" + MONTHS_RE + r"|\d{1,2}|"
+                                                      r"(19|20)\d{2})", w["text"].strip(",").lower())]
+        return len([w for w in words if is_value_token(w["text"])]) >= 3 and \
+            not any(has_letters(w["text"]) for w in words)
+
+    def aligned(main, sp):
+        tops = {round(v["top"]) for v in pages_words[main]}
+        figs = [w for w in pages_words[sp] if w["x0"] >= 0 and is_value_token(w["text"])]
+        return figs and sum(1 for w in figs if any(abs(round(w["top"]) - t) <= 1 for t in tops)) >= 0.7 * len(figs)
+
+    flags = [figures_only(p) for p in range(len(pages_words))]
+    spill, p = {}, 0
+    while p < len(pages_words):
+        if not flags[p]:
+            p += 1
+            continue
+        q = p
+        while q < len(pages_words) and flags[q]:
+            q += 1
+        m = q - p                                   # spilled pages p..q-1
+        for i in range(m):
+            sp = p + i
+            main = next((mp for mp in (p - m + i, sp - 1) if mp >= 0 and not flags[mp] and mp not in spill
+                         and aligned(mp, sp)), None)
+            if main is None:
+                continue
+            ws, prev = pages_words[sp], pages_words[main]
+            banner = {round(w["top"]) for w in ws if w["x0"] < 0}      # the repeated title, cut at the edge
+            inside = [w for w in ws if w["x0"] >= 0 and w["x1"] <= widths[sp] + 1 and round(w["top"]) not in banner]
+            offset = None
+            for w in ws:                            # a title word repeated on both pages at the same height
+                if w["x0"] < 0:
+                    twin = [v for v in prev if v["text"] == w["text"] and abs(v["top"] - w["top"]) < 1]
+                    if twin:
+                        offset = twin[0]["x0"] - w["x0"]
+                        break
+            if offset is None:
+                offset = max(v["x1"] for v in prev) + 12 - min(w["x0"] for w in inside)
+            moved = [dict(w, x0=w["x0"] + offset, x1=w["x1"] + offset) for w in inside]
+            pages_words[main] = prev + moved
+            pages_words[sp] = []
+            spill[main] = (sp, offset, min(w["x0"] for w in moved))
+        p = q
+    return spill
+
+
+def unspill(results, spill):
+    """Marks on a joined column go back to the page they came from."""
+    for r in results:
+        if r.box and r.page in spill:
+            p2, offset, split = spill[r.page]
+            if r.box[0] >= split - 0.5:
+                r.page = p2
+                r.box = (r.box[0] - offset, r.box[1], r.box[2] - offset, r.box[3])
 
 
 def read_pdf(path):
@@ -325,7 +396,7 @@ def read_pdf(path):
         for pno, p in enumerate(pdf.pages):
             ws = [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
                   if w.get("upright", True) and w.get("size", 9) > 5.2]
-            if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]):
+            if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]) or read_pdf.legend_pages:
                 read_pdf.legend_pages.add(pno)            # a legend page from an earlier run - ignore it
                 pages_words.append([])
                 continue
@@ -336,6 +407,8 @@ def read_pdf(path):
                 ws = ocr_page(doc, pno)
                 ocr_pages.add(pno)
             pages_words.append(ws)
+        widths = [float(p.width) for p in pdf.pages]
+    read_pdf.spill = merge_spilled_pages(pages_words, widths, ocr_pages)
     read_pdf.ocr_pages = ocr_pages
     read_pdf.page_words = pages_words
     read_pdf.page_ctx = {}
@@ -372,6 +445,8 @@ def read_pdf(path):
                 m = re.match(r"^(\d{1,2})\.\s+[A-Z][A-Za-z ,'&()/\-]+$", text)
                 if m and len(text) < 90 and not any(is_value_token(w["text"]) and len(w["text"]) >= 3 for w in ws):
                     statement, note_no = "Notes", int(m.group(1))
+            if statement not in (None, "Notes") and re.match(r"^note\s+\d{1,2}\s*[:–—.\-]\s*[A-Z]", text, re.I):
+                statement, note_no = "Notes", None   # notes start with "Note 3: ..." and no "Notes to the" heading
             if title_of(text) or statement is None:
                 continue
             if (len(ws) == 1 and ws[0]["text"].isdigit() and len(ws[0]["text"]) <= 3) or \
@@ -416,12 +491,14 @@ def read_pdf(path):
                 ln.label = text
                 ln.values, ln.boxes = {}, {}
             if (not ln.values and ln.label and YEAR_RE.match(ln.label.split(" ")[-1])
-                    and not NOTE_HEAD_RE.match(ln.label)
+                    and not NOTE_HEAD_RE.match(ln.label) and not re.match(r"^note\s+\d", text, re.I)
                     and not (statement == "Notes" and re.search(r"(000|£|\$|€)", ln.label))):
                 continue  # header rows such as "June 30, 2026"
             if statement == "Notes":
                 mh = re.match(r"^note\s+(\d{1,2})\s*[–—:.\-]?\s+[A-Z]", text, re.I)
-                if mh and not ln.values and len(text) < 100:
+                if mh and all(1900 <= abs(v) <= 2100 for v in ln.values.values()) and len(text) < 100:
+                    text = re.sub(r"\s+((\d{1,2}\s+)?[A-Z][a-z]{2,8}\.?\s+)?(\d{1,2},?\s+)?(19|20)\d{2}\b.*$", "", text)
+                    ln.values, ln.boxes = {}, {}
                     note_no = int(mh.group(1))      # "Note 7 – Property, plant and equipment"
                     ln.new_section = True
                     ln.label = f"{note_no}. " + re.sub(r"^note\s+\d{1,2}\s*[–—:.\-]?\s+", "", text, flags=re.I)
@@ -1199,6 +1276,51 @@ def sig_words(t):
     return {w for w in re.findall(r"[a-z]{4,}", t.lower()) if w not in STOP}
 
 
+def word_box(page, top, prefix):
+    """Box of the word starting with `prefix` on the row at `top` (falls back to the row's first word)."""
+    words = [w for w in read_pdf.page_words[page] if abs(w["top"] - top) < 4]
+    hit = [w for w in words if w["text"].startswith(prefix)] or sorted(words, key=lambda w: w["x0"])[:1]
+    return (hit[0]["x0"], hit[0]["top"], hit[0]["x1"], hit[0]["bottom"]) if hit else None
+
+
+def check_subnote_sequence(lines, results):
+    """Sub-notes run 5.1, 5.2, 5.3 under note 5; 5.2.1 sits under an existing 5.2; nothing skipped or repeated."""
+    ocr = read_pdf.ocr_pages
+    seen = {}                      # (scope, parent tuple) -> last child number
+    exists = set()
+    for ln in lines:
+        if ln.statement != "Notes" or not ln.new_section:
+            continue
+        m = re.match(r"^(\d{1,2})[.,](\d{1,2})(?:\.(\d{1,2}))?", ln.label)
+        if not (m and SUBNOTE_HEAD_RE.match(ln.label)):
+            continue
+        parts = tuple(int(g) for g in m.groups() if g)
+        num = ".".join(map(str, parts))
+        parent, child = parts[:-1], parts[-1]
+        where = f"{ln.scope} - Note {parts[0]}"
+        box = word_box(ln.page, ln.top, num)
+        problem = None
+        if ln.note_no is not None and parts[0] != ln.note_no:
+            problem = f"Sub-note {num} sits under note {ln.note_no}"
+        elif len(parts) == 3 and (ln.scope, parts[:2]) not in exists:
+            problem = f"Sub-note {num} has no {parts[0]}.{parts[1]} above it"
+        else:
+            last = seen.get((ln.scope, parent), 0)
+            if child == last:
+                problem = f"Sub-note {num} is repeated"
+            elif child > last + 1:
+                missing = ".".join(map(str, parent + (last + 1,)))
+                problem = f"Sub-note {num} follows {'.'.join(map(str, parent + (last,))) if last else 'the note heading'}"\
+                          f" - {missing} is missing"
+            elif child < last:
+                problem = f"Sub-note {num} comes after {'.'.join(map(str, parent + (last,)))} - out of order"
+        seen[(ln.scope, parent)] = max(child, seen.get((ln.scope, parent), 0))
+        exists.add((ln.scope, parts))
+        results.append(Result("Note numbering", where, ln.label[:60], "Sub-note", num, None,
+                              True if not problem else (None if ln.page in ocr else False), ln.page, box,
+                              problem or ""))
+
+
 def check_note_numbering(lines, results):
     mains, _, _ = note_index(lines)
     ocr = read_pdf.ocr_pages
@@ -1239,10 +1361,13 @@ def check_note_references(lines, results):
         where = f"{ln.scope} - {short(ln.statement)}"
         n = int(re.match(r"\d+", ln.note_ref).group())
         title = titles.get((ln.scope, n))
+        cand = [(len(sig_words(ln.label) & sig_words(t)), num) for (sc, num), t in titles.items()
+                if sc == ln.scope and num != n and sig_words(ln.label) & sig_words(t)]
+        hint = f" - note {max(cand)[1]} is '{titles[(ln.scope, max(cand)[1])]}'" if cand else ""
         if n not in mains.get(ln.scope, set()):
             results.append(Result("Note reference", where, ln.label, "Note", ln.note_ref, None,
                                   None if ln.page in ocr else False, ln.page, ln.note_ref_box,
-                                  f"Note {n} does not exist"))
+                                  f"Note {n} does not exist" + hint))
             continue
         ok = bool(sig_words(ln.label) & sig_words(title or ""))
         wrong = False                          # unrelated title and none of the figures are in that note
@@ -1254,12 +1379,13 @@ def check_note_references(lines, results):
                               True if ok else (False if wrong and ln.page not in ocr else None), ln.page,
                               ln.note_ref_box,
                               "" if ok else f"Note {n} is titled '{title}'" + (
-                                  " and does not contain this figure - the reference looks wrong" if wrong
+                                  " and does not contain this figure - the reference looks wrong" + hint if wrong
                                   else " - check the reference is right")))
 
 
 _NREF = r"\d{1,2}(?:\.\d{1,2}){0,2}(?![\d,])"
-INTER_RE = re.compile(r"\bnotes?\s+(" + _NREF + r"(?:\s*(?:&|and|,)\s*" + _NREF + r")*)(?!\s*to\s)", re.I)
+INTER_RE = re.compile(r"\bnotes?\s+(" + _NREF + r"(?:\s*(?:&|and|,)\s*" + _NREF + r")*)(?!\s*to\s)"
+                      r"(?!\s+" + MONTHS_RE + r"\b)", re.I)          # "Note | 31 Mar 2026" is a column header
 
 
 def check_inter_note_refs(lines, results):
@@ -1521,9 +1647,56 @@ def check_text_comparatives(current, prior, prior_date, same_period, results):
                                             f"(page {best['page'] + 1})"))
 
 
+def summary_cash_flow_items(lines):
+    """A summary cash flow ('Net cash from operating activities 1,400' with no lines above it): the three
+    'net cash' lines are the items of the net increase, not totals of anything."""
+    for (scope, st), bl in blocks_by([l for l in lines if l.statement == "Statement of cash flows"],
+                                     lambda l: (l.scope, l.statement)).items():
+        prev = None                     # the line with figures before this one
+        for l in bl:
+            if not l.values:
+                continue
+            if re.match(r"^net cash (flows? )?(from|used in|generated|\(used in\)|\(used\)|inflow|outflow)",
+                        l.label.strip(), re.I) and (prev is None or getattr(prev, "force_item", False)):
+                l.force_item = True
+            prev = l
+
+
+def orphan_notes(lines, results):
+    """A note with figures that nothing refers to: often the note a wrong reference should have pointed to."""
+    mains, subs, titles = note_index(lines)
+    referred = {(l.scope, int(l.note_ref.split(".")[0])) for l in lines if l.note_ref and
+                re.match(r"\d+", l.note_ref) and l.statement != "Notes"}
+    if len(referred) < 3:
+        return                          # the statements do not use note numbers at all
+    usual = re.compile(r"related part|segment|shariah|general|authori[sz]ation|events? after|subsequent event|"
+                       r"financial risk|fair value|corresponding|rounding|employees|accounting|estimates|"
+                       r"basis of|compliance|operations|reporting entity|approval", re.I)
+    for pno, rows in page_rows():
+        for ws in rows:
+            text = row_text(ws)[0]
+            for m in INTER_RE.finditer(text):
+                if m.start() == 0 and re.match(r"\s*[:–—.\-]?\s*[A-Z]", text[m.end():]):
+                    continue                       # "Note 11: Trade payables" is the heading, not a reference
+                for ref in re.findall(_NREF, m.group(1)):
+                    for sc in ("Company", "Consolidated"):
+                        referred.add((sc, int(ref.split(".")[0])))
+    for l in lines:
+        if l.statement == "Notes" and l.new_section and l.note_no and (l.scope, l.note_no) not in referred \
+                and re.match(r"^\d{1,2}\.\s", l.label) and not usual.search(l.label):
+            has_figs = any(x.values for x in lines if x.scope == l.scope and x.note_no == l.note_no)
+            if has_figs:
+                referred.add((l.scope, l.note_no))
+                results.append(Result("Note reference", f"{l.scope} - Note {l.note_no}", l.label[:60], "Note",
+                                      str(l.note_no), None, None, l.page, word_box(l.page, l.top, ""),
+                                      "No statement or note refers to this note - check the references"))
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
+    cur_spill = getattr(read_pdf, "spill", {})
     apply_unsigned_signs(lines)
+    summary_cash_flow_items(lines)
     results = []
     for (scope, st), bl in blocks_by(lines, lambda l: (l.scope, l.statement)).items():
         if st == "Notes":
@@ -1541,6 +1714,8 @@ def run(current, prior=None):
     check_note_references(lines, results)
     check_inter_note_refs(lines, results)
     check_note_numbering(lines, results)
+    check_subnote_sequence(lines, results)
+    orphan_notes(lines, results)
     rd = reporting_date()
     run.reporting_date = rd
     check_dates(results, rd)
@@ -1552,11 +1727,13 @@ def run(current, prior=None):
         cur_text = text_comparatives()
         prior_lines = read_pdf(prior)
         apply_unsigned_signs(prior_lines)
+        summary_cash_flow_items(prior_lines)
         same_period = is_interim() == cur_interim
         prior_text, prior_date = text_comparatives(), reporting_date()
         read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
         prior_year(lines, prior_lines, results, same_period)
         check_text_comparatives(cur_text, prior_text, prior_date, same_period, results)
+    unspill(results, cur_spill)
     ocr = getattr(read_pdf, "ocr_pages", set())
     for r in results:
         if r.page in ocr and r.ok is not True:
