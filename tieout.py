@@ -720,6 +720,150 @@ def cross_cast_soce(lines, results):
                               ln.boxes[total_k], "" if ok else "Row total does not equal the sum of the columns"))
 
 
+# ------------------------------------------------------------------ statement of changes in equity
+BAL_RE = re.compile(r"^(balance|as at|at (\d{1,2}(st|nd|rd|th)? )?[a-z]+ \d|at \d|closing balance|opening balance)",
+                    re.I)
+PROFIT_RE = re.compile(r"^(net )?(profit|loss|\(loss\)|profit\s*/\s*\(loss\))(\s*/\s*\(?loss\)?)?"
+                       r"( after (income )?tax(ation)?)?( for the (year|period))?\s*$", re.I)
+OCI_RE = re.compile(r"^other comprehensive (income|loss|\(loss\))", re.I)
+TCI_RE = re.compile(r"^total comprehensive (income|loss|\(loss\))", re.I)
+
+
+def current_cols(ln):
+    """Keys of the current and comparative period: a P&L with quarter and cumulative columns (four figures)
+    compares on the cumulative pair."""
+    keys = sorted(ln.values)
+    return (keys[2], keys[3]) if len(keys) == 4 else (keys[0], keys[1] if len(keys) > 1 else None)
+
+
+def vec_sum(rows, keys):
+    return {k: sum(r.values.get(k, 0) for r in rows) for k in keys}
+
+
+def equity_ties(lines, results):
+    """Equity statement: profit and OCI agree to the P&L / comprehensive income, each column rolls forward from
+    opening to closing, closing (and opening) balances agree to the financial position, dividends and share
+    issues agree to a supporting figure."""
+    ocr = read_pdf.ocr_pages
+    for scope in sorted({l.scope for l in lines}):
+        soce = [l for l in lines if l.scope == scope and l.statement == "Statement of changes in equity" and l.values]
+        if not soce:
+            continue
+        where = f"{scope} - changes in equity"
+        keys = sorted({k for r in soce for k in r.values})
+        total_k = keys[-1]
+        bal = [i for i, r in enumerate(soce) if BAL_RE.match(r.label.strip())]
+        blocks = [(a, b) for a, b in zip(bal, bal[1:]) if b - a > 1]
+
+        def add(row, k, expected, ok, msg, check="Equity statement", item=None):
+            results.append(Result(check, where, item or row.label or "(subtotal)", col_name(k), row.values.get(k, 0),
+                                  expected, ok if (ok or row.page not in ocr) else None, row.page,
+                                  row.boxes.get(k), msg))
+
+        # 1. each column rolls forward: opening + movements = closing (subtotal rows are not counted twice)
+        for a, b in blocks:
+            moves, run = [], []
+            for r in soce[a + 1:b]:
+                blank = not r.label.strip() or r.label.lower().startswith("total")
+                if run and (blank or (len(run) > 1 and all(abs(r.values.get(k, 0) - vec_sum(run, [k])[k]) <= TOL
+                                                           for k in keys))):
+                    run = []
+                    continue
+                moves.append(r)
+                run.append(r)
+            for k in keys:
+                if k not in soce[b].values:
+                    continue
+                exp = soce[a].values.get(k, 0) + sum(r.values.get(k, 0) for r in moves)
+                ok = abs(exp - soce[b].values[k]) <= TOL
+                add(soce[b], k, exp, ok, "" if ok else "Closing balance is not opening balance plus the movements",
+                    check="Casting")
+
+        # 2. profit and other comprehensive income agree to the P&L and the statement of comprehensive income
+        pl = [l for l in lines if l.scope == scope and l.values and PROFIT_RE.match(l.label.strip())
+              and l.statement in ("Statement of profit or loss", "Statement of comprehensive income")]
+        pl = sorted(pl, key=lambda l: l.statement != "Statement of profit or loss")
+        oci = [l for l in lines if l.scope == scope and l.values and l.statement == "Statement of comprehensive income"
+               and OCI_RE.match(l.label.strip()) and "net" in l.label.lower()]
+        tci = [l for l in lines if l.scope == scope and l.values and TCI_RE.match(l.label.strip())
+               and l.statement in ("Statement of comprehensive income", "Statement of profit or loss")]
+        # current period = last block; comparative = the block that closes a year earlier (an interim equity
+        # statement may also show the months between, e.g. January-June 2025 in a December half-year)
+        def close_date(i):
+            ds = find_dates(soce[i].label)
+            return ds[0][0] if ds else None
+        periods = blocks[-1:]
+        if len(blocks) >= 2:
+            cd = close_date(blocks[-1][1])
+            comp = [blk for blk in blocks[:-1] if cd and close_date(blk[1]) and
+                    (close_date(blk[1]).year, close_date(blk[1]).month, close_date(blk[1]).day) ==
+                    (cd.year - 1, cd.month, cd.day)]
+            periods.append(comp[-1] if comp else blocks[-2])
+        for pos, (a, b) in enumerate(periods):                     # pos 0 = current period, 1 = comparative
+            rows = soce[a + 1:b]
+            for rx, src, name in ((PROFIT_RE, pl, "profit or loss"), (OCI_RE, oci, "comprehensive income"),
+                                  (TCI_RE, tci, "comprehensive income")):
+                for r in [r for r in rows if rx.match(r.label.strip()) and total_k in r.values][:1]:
+                    if not src:
+                        continue
+                    k = current_cols(src[0])[pos]
+                    if k is None or k not in src[0].values:
+                        continue
+                    exp = src[0].values[k]
+                    ok = abs(r.values[total_k] - exp) <= TOL
+                    add(r, total_k, exp, ok, f"Agrees to {src[0].label} ({short(src[0].statement)})" if ok else
+                        f"Does not agree to the statement of {name} ({src[0].label})")
+            # no "other comprehensive income - net" line: the OCI is total comprehensive income less profit
+            if not oci and tci and pl:
+                for r in [r for r in rows if OCI_RE.match(r.label.strip()) and total_k in r.values][:1]:
+                    kt, kp = current_cols(tci[0])[pos], current_cols(pl[0])[pos]
+                    if kt in tci[0].values and kp in pl[0].values:
+                        exp = tci[0].values[kt] - pl[0].values[kp]
+                        ok = abs(r.values[total_k] - exp) <= TOL
+                        add(r, total_k, exp, ok, "Agrees to comprehensive income less profit" if ok else
+                            "Does not agree to total comprehensive income less profit")
+
+        # 3. closing and opening balances agree to the equity lines on the financial position
+        fp = [l for l in lines if l.scope == scope and l.statement == "Statement of financial position" and l.values]
+        if fp and blocks:
+            fpk = sorted({k for l in fp for k in l.values})
+            a, b = blocks[-1]
+            for row, pos in ((soce[b], 0), (soce[a], 1)):
+                if pos >= len(fpk):
+                    continue
+                have = {l.values[fpk[pos]] for l in fp if fpk[pos] in l.values}
+                found = lambda v: any(abs(v - h) <= TOL for h in have)
+                cols = [k for k in keys if row.values.get(k)]
+                total_ok = total_k in row.values and found(row.values[total_k])
+                side = "closing" if pos == 0 else "opening"
+                for i, k in enumerate(cols):
+                    v = row.values[k]
+                    if k == total_k:
+                        add(row, k, None, total_ok, "Agrees to the financial position" if total_ok else
+                            f"Total equity ({side}) not found on the financial position")
+                        continue
+                    ok = found(v) or any(found(sum(row.values.get(c, 0) for c in cols[i0:i1]))
+                                         for i0 in range(len(cols)) for i1 in range(i0 + 2, len(cols))
+                                         if cols[i0] <= k < cols[min(i1, len(cols) - 1)] and total_k not in cols[i0:i1])
+                    add(row, k, None, True if ok else (None if total_ok else False),
+                        "Agrees to the financial position" if ok else
+                        ("Shown combined on the financial position - tie manually" if total_ok else
+                                       f"Not found on the financial position ({side} balance)"))
+
+        # 4. dividends and share issues agree to a supporting figure in the notes or cash flow
+        support = [l for l in lines if l.scope == scope and l.values and l.statement != "Statement of changes in equity"]
+        for r in soce:
+            lab = r.label.lower()
+            kind = "dividend" if "dividend" in lab else ("share" if re.search(r"issu|bonus|right", lab) else None)
+            if not kind or total_k not in r.values or not r.values[total_k]:
+                continue
+            v = abs(r.values[total_k])
+            hit = [l for l in support if kind in l.label.lower() and any(abs(abs(x) - v) <= TOL
+                                                                        for x in l.values.values())]
+            if hit:
+                add(r, total_k, None, True, f"Agrees to {short(hit[0].statement) if hit[0].statement != 'Notes' else 'note ' + str(hit[0].note_no)}")
+
+
 def note_ties(lines, results):
     notes = {}
     for ln in lines:
@@ -880,6 +1024,14 @@ def reporting_date():
             if re.search(r"\b(as at|ended)\b", text, re.I):
                 for d, _, _ in find_dates(text):
                     c[d] += 1
+    if not c:
+        # statements without dated headings ("£000 2026 2025"): the cover / notes text gives the year end
+        for pno, rows in page_rows():
+            for ws in rows:
+                text, _ = row_text(ws)
+                for d, st_, _ in find_dates(text):
+                    if re.search(r"(year|period|months) ended\s*$|\bas (at|of)\s*$", text[:st_], re.I):
+                        c[d] += 1
     return c.most_common(1)[0][0] if c else None
 
 
@@ -962,9 +1114,9 @@ def check_report(results, rd):
                 if ds:
                     auth = max(ds)
     for pno, rows in page_rows():
-        top = " ".join(row_text(ws)[0] for ws in rows[:8]).upper()
+        heads = [row_text(ws)[0].upper() for ws in rows[:8] if len(ws) <= 10]     # a heading, not a sentence
         body = " ".join(row_text(ws)[0] for ws in rows).lower()
-        if "REPORT" not in top or ("AUDITOR" not in top and "REVIEW REPORT" not in top):
+        if not any("REPORT" in h and ("AUDITOR" in h or "REVIEW REPORT" in h) for h in heads):
             continue
         if not any(k in body for k in ("conclusion", "opinion", "we have reviewed", "we have audited")):
             continue
@@ -1286,6 +1438,89 @@ def check_placeholders(results):
                                       "Placeholder left in the draft - complete before issue"))
 
 
+# ------------------------------------------------------------------ comparatives written in note text
+_AMT = r"(?:(?:Rs\.?|PKR|USD|GBP|£|\$|€)\s?)?\(?\d[\d,]*(?:\.\d+)?\)?"
+_UNIT = r"(?:\s?(?:%|per\s?cent|thousand|million|billion|mn|bn|m|k)\b)?"
+_PYLAB = r"(?:[A-Z][a-z]+\.?\s+\d{1,2},?\s+|\d{1,2}\s+[A-Z][a-z]+,?\s+)?(?:19|20)\d{2}"
+TEXT_PY_RE = re.compile(r"(?P<cur>" + _AMT + r")(?P<cu>" + _UNIT + r")\s*\(\s*(?P<lab>" + _PYLAB + r")\s*[:\-–]\s*"
+                        r"(?P<py>" + _AMT + r")(?P<pu>" + _UNIT + r")\s*\)")
+_SCALE = {"thousand": 1e3, "k": 1e3, "million": 1e6, "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9}
+
+
+def _amount(num, unit):
+    t = re.sub(r"[^\d.()\-]", "", num)
+    neg = t.startswith("(") and t.endswith(")")
+    t = t.strip("()")
+    if not t or t == ".":
+        return None
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    u = unit.strip().lower()
+    return (-v if neg else v) * _SCALE.get(u, 1)
+
+
+def text_comparatives():
+    """'... 5,000 shares were issued (2025: 2,000)' in the file just read: the context words before the amount,
+    the current amount, the comparative's label and amount, and where the comparative sits."""
+    out = []
+    for pno, rows in page_rows():
+        if pno in read_pdf.ocr_pages:
+            continue
+        prev, prev_spans = "", []
+        for ws in rows:
+            text, spans = row_text(ws)
+            joined = (prev + " " + text) if prev else text
+            off = len(prev) + 1 if prev else 0
+            for m in TEXT_PY_RE.finditer(joined):
+                if m.end() <= off:
+                    continue                           # wholly on the previous row: already seen
+                cur, py = _amount(m.group("cur"), m.group("cu")), _amount(m.group("py"), m.group("pu"))
+                if cur is None or py is None:
+                    continue
+                if re.fullmatch(r"(19|20)\d{2}", m.group("cur").strip("() ")) and not m.group("cu").strip():
+                    continue                           # "... year 2025 (2024: ...)" - a year, not an amount
+                words = re.findall(r"[a-z]{3,}", joined[:m.start()].lower())[-8:]
+                pe = m.end("py") - off
+                box = box_at(spans, pe) if pe > 0 else box_at(prev_spans, m.end("py"))
+                out.append(dict(page=pno, ctx=set(words), cur=cur, py=py, lab=m.group("lab"),
+                                pct="%" in m.group("cu") + m.group("pu") or "cent" in m.group("pu"),
+                                py_text=m.group("py") + m.group("pu"), cur_text=m.group("cur") + m.group("cu"),
+                                snippet=" ".join(words[-5:]), box=box))
+            prev, prev_spans = text, spans
+    return out
+
+
+def check_text_comparatives(current, prior, prior_date, same_period, results):
+    """A comparative written in a note's text agrees to the amount the same sentence gave in last year's
+    statements."""
+    for c in current:
+        ds = find_dates(c["lab"])
+        if prior_date:
+            if ds and ds[0][0] != prior_date:
+                continue                               # e.g. 'June 30, 2025' against an annual December file
+            if not ds and (int(re.search(r"(19|20)\d{2}", c["lab"]).group()) != prior_date.year or not same_period):
+                continue
+        best, score = None, 0.0
+        for p in prior:
+            if p["pct"] != c["pct"]:
+                continue
+            shared = len(c["ctx"] & p["ctx"])
+            sc = shared / max(1, len(c["ctx"] | p["ctx"]))
+            if shared >= 3 and sc > score:
+                best, score = p, sc
+        if not best or score < 0.5:
+            continue
+        tol = 0.0001 if c["pct"] or c["py"] != int(c["py"]) else TOL
+        scale = max(1.0, abs(best["cur"]) * 1e-9)
+        ok = abs(c["py"] - best["cur"]) <= tol * scale
+        results.append(Result("Prior year", f"Company - text (page {c['page'] + 1})", f"...{c['snippet']}", "Text",
+                              c["py_text"].strip(), best["cur_text"].strip(), ok, c["page"], c["box"],
+                              "" if ok else f"Last year's statements give {best['cur_text'].strip()} for this "
+                                            f"(page {best['page'] + 1})"))
+
+
 def run(current, prior=None):
     lines = read_pdf(current)
     apply_unsigned_signs(lines)
@@ -1299,6 +1534,7 @@ def run(current, prior=None):
             cast_lines(bl, f"{scope} - {st.replace('Statement of ', '')}", results)
     balance_check(lines, results)
     cross_cast_soce(lines, results)
+    equity_ties(lines, results)
     note_ties(lines, results)
     caption_ties(lines, results)
     statement_links(lines, results)
@@ -1313,11 +1549,14 @@ def run(current, prior=None):
     if prior:
         saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages)
         cur_interim = is_interim()
+        cur_text = text_comparatives()
         prior_lines = read_pdf(prior)
         apply_unsigned_signs(prior_lines)
         same_period = is_interim() == cur_interim
+        prior_text, prior_date = text_comparatives(), reporting_date()
         read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
         prior_year(lines, prior_lines, results, same_period)
+        check_text_comparatives(cur_text, prior_text, prior_date, same_period, results)
     ocr = getattr(read_pdf, "ocr_pages", set())
     for r in results:
         if r.page in ocr and r.ok is not True:
@@ -1337,6 +1576,8 @@ CHECKS = [
     ("Note tie", "N", "Agreed to note", "Figure on the statement agrees to the note"),
     ("Note reference", "NR", "Note reference", "Referenced note exists and its title matches the caption"),
     ("Inter-note reference", "IR", "Inter-note reference", "Note or sub-note referred to exists"),
+    ("Equity statement", "E", "Agreed in equity statement",
+     "Equity statement agrees to the P&L, comprehensive income, financial position and supporting notes"),
     ("Between statements", "S", "Agreed between statements", "Same figure agrees on two statements (e.g. P&L and cash flow)"),
     ("Prior year", "PY", "Agreed to prior year", "Comparative agrees to last year's financial statements"),
     ("Date", "D", "Date", "Date agrees to the reporting date"),
