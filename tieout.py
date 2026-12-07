@@ -819,8 +819,10 @@ def cross_cast_soce(lines, results):
 
 
 # ------------------------------------------------------------------ statement of changes in equity
-BAL_RE = re.compile(r"^(balance|as at|at (\d{1,2}(st|nd|rd|th)? )?[a-z]+ \d|at \d|closing balance|opening balance)",
-                    re.I)
+BAL_RE = re.compile(r"^(balance|as at|at (\d{1,2}(st|nd|rd|th)? )?[a-z]+ \d|at \d|closing balance|opening balance)|"
+                    r"\bat (the )?(beginning|start|end) of (the )?(year|period)|\b(brought|carried) forward$|"
+                    r"^(opening|closing)\b", re.I)
+OPEN_RE = re.compile(r"\b(beginning|start) of (the )?(year|period)|brought forward|^opening\b", re.I)
 PROFIT_RE = re.compile(r"^(net )?(profit|loss|\(loss\)|profit\s*/\s*\(loss\))(\s*/\s*\(?loss\)?)?"
                        r"( after (income )?tax(ation)?)?( for the (year|period))?\s*$", re.I)
 OCI_RE = re.compile(r"^other comprehensive (income|loss|\(loss\))", re.I)
@@ -838,6 +840,77 @@ def vec_sum(rows, keys):
     return {k: sum(r.values.get(k, 0) for r in rows) for k in keys}
 
 
+def vertical_equity(lines, scope, soce, results):
+    """An equity statement laid out like the other statements, with a column per year:
+    'Retained earnings at beginning of year / Profit for the year / Dividends paid / at end of year'.
+    Each column rolls forward; profit agrees to the P&L; the closing balance agrees to the financial position
+    and this year's opening to last year's closing. Returns False when the layout is columnar instead."""
+    if max(len(r.values) for r in soce) > 2 or not any(OPEN_RE.search(r.label) for r in soce):
+        return False
+    ocr = read_pdf.ocr_pages
+    where = f"{scope} - changes in equity"
+    keys = sorted({k for r in soce for k in r.values})
+    bal = [i for i, r in enumerate(soce) if BAL_RE.search(r.label.strip())]
+
+    def add(row, k, expected, ok, msg, check="Equity statement"):
+        results.append(Result(check, where, row.label or "(subtotal)", col_name(k), row.values.get(k, 0), expected,
+                              ok if (ok or row.page not in ocr) else None, row.page, row.boxes.get(k), msg))
+
+    pl = sorted([l for l in lines if l.scope == scope and l.values and PROFIT_RE.match(l.label.strip())
+                 and l.statement in ("Statement of profit or loss", "Statement of comprehensive income")],
+                key=lambda l: l.statement != "Statement of profit or loss")
+    fp = [l for l in lines if l.scope == scope and l.statement == "Statement of financial position" and l.values]
+    fpk = sorted({k for l in fp for k in l.values})
+    for a, b in zip(bal, bal[1:]):
+        if b - a < 2 or not OPEN_RE.search(soce[a].label):
+            continue
+        moves, run = [], []
+        for r in soce[a + 1:b]:                    # movements; a subtotal of the rows above is not counted twice
+            blank = not r.label.strip() or r.label.lower().startswith("total")
+            if run and (blank or (len(run) > 1 and all(abs(r.values.get(k, 0) - sum(x.values.get(k, 0) for x in run))
+                                                       <= TOL for k in keys))):
+                run = []
+                continue
+            moves.append(r)
+            run.append(r)
+        for k in keys:
+            if k not in soce[b].values:
+                continue
+            exp = soce[a].values.get(k, 0) + sum(r.values.get(k, 0) for r in moves)
+            ok = abs(exp - soce[b].values[k]) <= TOL
+            add(soce[b], k, exp, ok, "" if ok else "Closing balance is not opening balance plus the movements",
+                check="Casting")
+        for i, k in enumerate(keys[:2]):
+            # profit for the year agrees to the P&L (same column)
+            for r in [r for r in moves if PROFIT_RE.match(r.label.strip()) and k in r.values][:1]:
+                if pl:
+                    pk = current_cols(pl[0])[i]
+                    if pk is not None and pk in pl[0].values:
+                        exp = pl[0].values[pk]
+                        ok = abs(r.values[k] - exp) <= TOL
+                        add(r, k, exp, ok, f"Agrees to {pl[0].label} ({short(pl[0].statement)})" if ok else
+                            f"Does not agree to the statement of profit or loss ({pl[0].label})")
+            # closing balance agrees to the financial position, same column
+            if i < len(fpk) and k in soce[b].values:
+                v = soce[b].values[k]
+                same = [l for l in fp if fpk[i] in l.values and abs(l.values[fpk[i]] - v) <= TOL]
+                cap = [l for l in fp if fpk[i] in l.values and stem_words(l.label) & stem_words(soce[b].label)]
+                if same:
+                    add(soce[b], k, v, True, f"Agrees to the financial position ({same[0].label})")
+                elif cap:
+                    add(soce[b], k, cap[0].values[fpk[i]], False,
+                        f"Does not agree to {cap[0].label} on the financial position")
+                else:
+                    add(soce[b], k, None, None, "Closing balance not found on the financial position - tie manually")
+        # this year's opening = last year's closing (the comparative column)
+        if len(keys) == 2 and keys[0] in soce[a].values and keys[1] in soce[b].values:
+            v, exp = soce[a].values[keys[0]], soce[b].values[keys[1]]
+            ok = abs(v - exp) <= TOL
+            add(soce[a], keys[0], exp, ok, "Agrees to last year's closing balance" if ok else
+                "Opening balance does not agree to last year's closing balance")
+    return True
+
+
 def equity_ties(lines, results):
     """Equity statement: profit and OCI agree to the P&L / comprehensive income, each column rolls forward from
     opening to closing, closing (and opening) balances agree to the financial position, dividends and share
@@ -848,6 +921,8 @@ def equity_ties(lines, results):
         if not soce:
             continue
         where = f"{scope} - changes in equity"
+        if vertical_equity(lines, scope, soce, results):
+            continue
         keys = sorted({k for r in soce for k in r.values})
         total_k = keys[-1]
         bal = [i for i, r in enumerate(soce) if BAL_RE.match(r.label.strip())]
