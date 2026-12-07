@@ -1,7 +1,7 @@
 import sys, tieout, copy
 FFC = sys.argv[1] if len(sys.argv) > 1 else 'samples/FFC_HY2026.pdf'
 base = tieout.read_pdf(FFC)
-def mutated(path):
+def mutated(path, *args, **kwargs):
     ls = copy.deepcopy(base)
     for l in ls:
         if l.scope=='Company' and l.statement=='Statement of financial position' and l.label=='Stock in trade': l.values[0] += 1000

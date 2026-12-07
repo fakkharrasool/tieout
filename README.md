@@ -12,22 +12,25 @@ Excel report has Summary, Exceptions, All checks and Legend sheets.
 | C | Cast | Total or subtotal agrees to the figures above it |
 | F | Footed | Figure is included in a total that casts |
 | X | Cross-cast | Row total agrees to the columns across (equity statement), including an owners' sub-total column |
+| E | Agreed in equity statement | Equity statement: profit and OCI agree to the P&L and comprehensive income; opening and closing balances agree to the financial position; dividends and share issues to a supporting figure. Each column also rolls forward (opening + movements = closing, C) |
 | B | Balances | Total assets agree to total equity and liabilities |
 | NC | Note cast | Figures inside the note add up to its subtotals and totals |
 | N | Agreed to note | Figure on the statement agrees to the note |
 | NR | Note reference | Referenced note exists and its title matches the line caption |
-| IR | Inter-note reference | Note or sub-note referred to ("as detailed in note 7.1", "5.1" in a note) exists |
+| IR | Inter-note reference | Note or sub-note referred to ("as detailed in note 7.1", "5.1" in a note, a note cited in the auditor's report) exists, and the words before it fit that note's subject |
 | S | Agreed between statements | Same figure agrees on two statements: cash flow and comprehensive income lines to the P&L, closing cash to the balance sheet |
-| PY | Agreed to prior year | Comparative agrees to last year's financial statements (needs last year's PDF) |
+| PY | Agreed to prior year | Comparatives on statements and in note tables, and amounts written in note text ("(2025: 570)"), agree to last year's financial statements (needs last year's PDF) |
 | D | Date | Statement headings, notes headings and the current-period column heading agree to the reporting date |
 | R | Auditor's report | Report refers to the reporting date and is dated on or after the date the statements were authorised |
 | PH | Placeholder | No draft placeholders left ([date], TBC, XX) |
-| NN | Note numbering | Notes 1 to N are all present and match "the annexed notes 1 to N" |
+| NN | Note numbering | Notes 1 to N are all present and match "the annexed notes 1 to N"; sub-notes run 5.1, 5.2, 5.2.1 under the right note |
 
 Marks: green tick = agrees, red cross with a red box = exception, amber ? = review manually.
 The arithmetic is plain code, with no AI, so every check is exact (tolerance of 1 for rounding).
 
 ## Web app
+After upload a pop-up lists the parts TieOut found (auditor's report, each statement, notes, directors' report,
+scanned pages) with page ranges; unticked pages are left out of every check.
 `server.py` (FastAPI) with the pages in `web/` is the portal: login, upload, results, downloads, files
 deleted after 30 minutes. Deployment steps are in DEPLOY.md (Render). `app.py` is the older Streamlit portal.
 

@@ -388,13 +388,17 @@ def unspill(results, spill):
                 r.box = (r.box[0] - offset, r.box[1], r.box[2] - offset, r.box[3])
 
 
-def read_pdf(path):
+def read_pdf(path, skip=None):
     pages_words, ocr_pages = [], set()
     with pdfplumber.open(path) as pdf:
         heights = [float(p.height) for p in pdf.pages]
         doc = pdfium.PdfDocument(path) if HAVE_OCR else None
         read_pdf.legend_pages = set()
+        skip = set(skip or ())
         for pno, p in enumerate(pdf.pages):
+            if pno in skip:
+                pages_words.append([])                    # left out by the user: no checks, no marks
+                continue
             ws = [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
                   if w.get("upright", True) and w.get("size", 9) > 5.2]
             if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]) or read_pdf.legend_pages:
@@ -1774,8 +1778,75 @@ def orphan_notes(lines, results):
                                       "No statement or note refers to this note - check the references"))
 
 
-def run(current, prior=None):
-    lines = read_pdf(current)
+FRONT_RE = re.compile(r"DIRECTORS'?’? (REPORT|REVIEW)|CHAIRMAN|STRATEGIC REPORT|COMPANY INFORMATION|CORPORATE INFORMATION|"
+                      r"^CONTENTS|TABLE OF CONTENTS|VISION|MISSION|NOTICE OF|REVIEW OF OPERATIONS|CORPORATE GOVERNANCE|"
+                      r"SUSTAINABILITY|PATTERN OF SHAREHOLDING|DIRECTORS'?’? RESPONSIBILIT|GOVERNANCE REPORT|"
+                      r"REMUNERATION REPORT|CHIEF EXECUTIVE", re.M)
+
+
+def scan_sections(path):
+    """A quick look at each page (no OCR) to name the parts of the PDF, for the user to choose what to check.
+    Returns [{"label", "scope", "kind", "pages": [first, last] (1-based), "check": default tick}]."""
+    kinds = []
+    with pdfplumber.open(path) as pdf:
+        for pno, p in enumerate(pdf.pages):
+            ws = [w for w in p.extract_words() if w.get("upright", True)]
+            rows = group_rows(ws)
+            heads = [" ".join(w["text"] for w in r) for r in rows[:10]]
+            head_up = "\n".join(h.upper() for h in heads)
+            letters = re.findall(r"[^\W\d_]", " ".join(w["text"] for w in ws))
+            kind = None
+            if "tie-out - legend and summary" in " ".join(heads).lower():
+                kind = ("Earlier TieOut legend", "", "legend")
+            elif kinds and kinds[-1][2] == "legend":
+                kind = kinds[-1]
+            elif needs_ocr(p, [dict(w, text=clean_token(w["text"])) for w in ws]):
+                kind = ("Scanned pages", "", "scan")
+            elif any(re.match(r"^(table of )?contents\b", h.strip(), re.I) for h in heads[:4]):
+                kind = ("Contents", "", "front")
+            elif letters and sum(c.isascii() for c in letters) < 0.6 * len(letters):
+                kind = ("Urdu section", "", "front")
+            else:
+                for h, r in zip(heads, rows[:10]):
+                    if "REPORT" in h.upper() and ("AUDITOR" in h.upper() or "REVIEW REPORT" in h.upper()) and len(r) <= 10:
+                        top = " ".join(heads).lower()
+                        kind = ("Auditor's report", "Consolidated" if "consolidated" in top else "Company", "report")
+                        break
+                    if re.search(r"(?<![\d,])\d{1,3}\s*$", h) and re.search(r"statement|notes?\b", h, re.I) and len(r) > 3:
+                        continue                         # a contents entry ending in its page number
+                    t = title_of(h) or (title_of(h, loose=True) if not re.search(r"\d\s*$", h) else None)
+                    if t:
+                        kind = (t[1].replace("Statement of", "Statement of"), t[0], "fs")
+                        break
+                    if re.match(r"^note\s+\d{1,2}\s*[:–—.\-]\s*[A-Z]", h, re.I):
+                        kind = ("Notes", "Company", "fs")
+                        break
+                front = [FRONT_RE.match(h.upper().strip()) for h in heads[:5]]
+                front = [m for m in front if m]
+                if kind is None and front:
+                    kind = (front[0].group().title().replace("'S", "'s").replace("’S", "’s").strip(), "", "front")
+            if kind is None and kinds and kinds[-1][2] in ("fs", "report", "scan"):
+                kind = kinds[-1]                         # a statement, note or report running on
+            kinds.append(kind or ("Other pages", "", "front"))
+    out = []
+    for pno, (label, scope, kind) in enumerate(kinds):
+        name = f"{label} ({scope.lower()})" if scope and (label == "Auditor's report" or label == "Notes" or
+                                                        any(k[1] == "Consolidated" for k in kinds)) else label
+        if out and out[-1]["label"] == name and out[-1]["pages"][1] == pno:
+            out[-1]["pages"][1] = pno + 1
+        else:
+            out.append({"label": name, "kind": kind, "pages": [pno + 1, pno + 1],
+                        "check": kind in ("fs", "report", "scan")})
+    for i, sec in enumerate(out):                 # a lone scanned cover is not worth reading; scanned statements are
+        if sec["kind"] == "scan":
+            near = [out[j]["kind"] for j in (i - 1, i + 1) if 0 <= j < len(out)]
+            sec["check"] = sec["pages"][1] - sec["pages"][0] >= 2 or any(k in ("fs", "report") for k in near)
+    return out
+
+
+def run(current, prior=None, skip=None):
+    """skip: page numbers (0-based) of the current file to leave out, e.g. the directors' report."""
+    lines = read_pdf(current, skip)
     cur_spill = getattr(read_pdf, "spill", {})
     apply_unsigned_signs(lines)
     summary_cash_flow_items(lines)

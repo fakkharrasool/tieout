@@ -74,3 +74,16 @@ footer { text-align: center; color: var(--muted); font-size: 13px; padding: 20px
 [hidden] { display: none !important; }
 label.drop { font-weight: 400; }
 .table { max-height: 460px; overflow-y: auto; } th { position: sticky; top: 0; }
+
+.modal { position: fixed; inset: 0; background: rgba(15, 23, 30, .45); display: flex; align-items: flex-start;
+  justify-content: center; padding: 6vh 14px; z-index: 10; overflow-y: auto; }
+.modal-box { background: var(--card); border-radius: 12px; padding: 22px; width: 100%; max-width: 560px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .2); }
+.sec { display: grid; grid-template-columns: 22px 1fr 110px; gap: 10px; align-items: center; padding: 8px 0;
+  border-top: 1px solid var(--line); }
+.sec:first-child { border-top: 0; }
+.sec input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--brand); }
+.sec .pr { font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+  width: 100%; margin: 0; text-align: center; }
+.sec.off .sec-name { color: var(--muted); }
+.sec-kind { font-size: 11px; color: var(--muted); display: block; }

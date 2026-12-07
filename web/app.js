@@ -57,9 +57,75 @@ $("run").onclick = async () => {
 
 function metric(label, value, cls = "") { return `<div class="metric ${cls}"><b>${value}</b><span class="muted small">${label}</span></div>`; }
 
+let modalJob = null;
+const shownModal = new Set();
+
+function parsePages(text, max) {
+  const out = new Set();
+  for (const part of text.split(",")) {
+    const m = part.trim().match(/^(\d+)\s*(?:[-–to]+\s*(\d+))?$/);
+    if (!m) { if (part.trim()) return null; continue; }
+    const a = +m[1], b = m[2] ? +m[2] : a;
+    if (a < 1 || b > max || b < a) return null;
+    for (let p = a; p <= b; p++) out.add(p);
+  }
+  return out;
+}
+
+function openModal(j) {
+  modalJob = j;
+  shownModal.add(j.id);
+  $("modal-file").textContent = `${j.name} - ${j.pages} pages`;
+  $("modal-err").hidden = true;
+  const kindName = { fs: "Financial statements", report: "Auditor's report", scan: "Scanned - read with OCR",
+                     front: "Not part of the financial statements", legend: "From an earlier TieOut run" };
+  $("modal-sections").innerHTML = j.sections.map((s, i) => {
+    const pr = s.pages[0] === s.pages[1] ? `${s.pages[0]}` : `${s.pages[0]}-${s.pages[1]}`;
+    return `<label class="sec ${s.check ? "" : "off"}" data-i="${i}">
+      <input type="checkbox" ${s.check ? "checked" : ""} ${s.kind === "legend" ? "disabled" : ""}>
+      <span class="sec-name">${esc(s.label)}<span class="sec-kind">${kindName[s.kind] || ""}</span></span>
+      <input class="pr" type="text" inputmode="numeric" value="${pr}" aria-label="Pages">
+    </label>`;
+  }).join("");
+  document.querySelectorAll("#modal-sections .sec input[type=checkbox]").forEach((c) =>
+    c.addEventListener("change", () => c.closest(".sec").classList.toggle("off", !c.checked)));
+  $("modal").hidden = false;
+}
+
+$("modal-go").onclick = async () => {
+  const pages = new Set();
+  for (const row of document.querySelectorAll("#modal-sections .sec")) {
+    if (!row.querySelector("input[type=checkbox]").checked) continue;
+    const got = parsePages(row.querySelector(".pr").value, modalJob.pages);
+    if (!got) {
+      $("modal-err").textContent = `Pages for "${row.querySelector(".sec-name").firstChild.textContent}" should look like 5-12 or 5-8, 10 (1 to ${modalJob.pages}).`;
+      $("modal-err").hidden = false;
+      return;
+    }
+    got.forEach((p) => pages.add(p));
+  }
+  if (!pages.size) { $("modal-err").textContent = "Tick at least one part to check."; $("modal-err").hidden = false; return; }
+  try {
+    await api(`/api/jobs/${modalJob.id}/start`, { method: "POST", headers: { "Content-Type": "application/json" },
+                                                 body: JSON.stringify({ pages: [...pages] }) });
+    $("modal").hidden = true;
+    refresh();
+  } catch (e) { $("modal-err").textContent = e.message; $("modal-err").hidden = false; }
+};
+
+$("modal-cancel").onclick = async () => {
+  $("modal").hidden = true;
+  try { await api(`/api/jobs/${modalJob.id}`, { method: "DELETE" }); } catch (e) { /* already gone */ }
+  refresh();
+};
+
 function renderJob(j) {
   const head = `<div class="job-head"><span class="job-name">${esc(j.name)}</span>
     <span class="muted small">${j.prior_name ? "with prior year: " + esc(j.prior_name) : "no prior-year file"}</span></div>`;
+  if (j.status === "choose")
+    return `<div class="job">${head}<p>Choose which parts of the PDF to check.</p>
+      <div class="actions"><button class="primary" data-choose="${j.id}">Choose parts</button>
+      <button class="link" data-del="${j.id}">Remove</button></div></div>`;
   if (j.status === "queued")
     return `<div class="job">${head}<p><span class="spinner"></span>Waiting - number ${j.position} in the queue.</p></div>`;
   if (j.status === "running")
@@ -89,7 +155,7 @@ function renderJob(j) {
       <a class="btn" href="/api/jobs/${j.id}/xlsx">Excel report</a>
       <button class="link" data-del="${j.id}">Delete now</button>
     </div>
-    <p class="muted small">${j.pages} pages, ${j.seconds}s. Deleted automatically in ${j.expires_in} min.</p>
+    <p class="muted small">${j.pages} pages, ${j.seconds}s.${j.left_out ? ` Pages left out: ${esc(j.left_out)}.` : ""} Deleted automatically in ${j.expires_in} min.</p>
     <details><summary>Checks by type</summary><div class="table"><table>
       <thead><tr><th>Code</th><th>Check</th><th>Agree</th><th>Exceptions</th><th>Review</th></tr></thead><tbody>${byCheck}</tbody></table></div></details>
     ${items ? `<details ${j.exceptions ? "open" : ""}><summary>Exceptions and items to review (${j.items.length})</summary><div class="table"><table>
@@ -109,6 +175,10 @@ async function refresh() {
     try { await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
     refresh();
   }));
+  document.querySelectorAll("[data-choose]").forEach((b) => (b.onclick = () =>
+    openModal(jobs.find((x) => x.id === b.dataset.choose))));
+  const fresh = jobs.find((x) => x.status === "choose" && !shownModal.has(x.id));
+  if (fresh && $("modal").hidden) openModal(fresh);
   clearTimeout(polling);
   if (jobs.some((j) => j.status === "queued" || j.status === "running")) polling = setTimeout(refresh, 2000);
   else polling = setTimeout(refresh, 60000); // keeps the expiry countdown current

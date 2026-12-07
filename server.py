@@ -23,6 +23,7 @@ from pathlib import Path
 import pdfplumber
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 import tieout
@@ -76,7 +77,7 @@ def sweeper():
     while True:
         time.sleep(60)
         for jid, job in list(JOBS.items()):
-            if time.time() - job["created"] > KEEP and job["status"] in ("done", "failed"):
+            if time.time() - job["created"] > KEEP and job["status"] in ("done", "failed", "choose"):
                 delete_job(jid)
 
 
@@ -98,7 +99,7 @@ def process(job_id):
         try:
             with pdfplumber.open(cur) as pdf:
                 job["pages"] = len(pdf.pages)
-            results, _ = tieout.run(str(cur), str(pri) if pri else None)
+            results, _ = tieout.run(str(cur), str(pri) if pri else None, skip=job.get("skip"))
             ocr = sorted(p + 1 for p in getattr(tieout.read_pdf, "ocr_pages", set()))
             was_marked = bool(getattr(tieout.read_pdf, "legend_pages", set()))
             tieout.write_excel(results, d / "report.xlsx", job["name"])
@@ -201,12 +202,47 @@ async def create_job(request: Request, current: UploadFile = File(...), prior: U
     except HTTPException:
         shutil.rmtree(d, ignore_errors=True)
         raise
-    JOBS[job_id] = dict(user=user, status="queued", created=time.time(), dir=str(d),
+    try:
+        sections = await run_in_threadpool(tieout.scan_sections, str(d / "current.pdf"))
+    except Exception:  # noqa: BLE001 - a PDF pdfplumber cannot open
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, "This PDF could not be read.")
+    JOBS[job_id] = dict(user=user, status="choose", created=time.time(), dir=str(d),
                         name=Path(current.filename or "statements.pdf").name,
-                        prior_name=Path(prior.filename).name if prior is not None and prior.filename else None)
+                        prior_name=Path(prior.filename).name if prior is not None and prior.filename else None,
+                        sections=sections, pages=sections[-1]["pages"][1] if sections else 0)
+    return {"id": job_id}
+
+
+@app.post("/api/jobs/{job_id}/start")
+async def start_job(request: Request, job_id: str):
+    """The user has ticked the parts of the PDF to check: everything else is left out."""
+    job = own_job(request, job_id)
+    if job["status"] != "choose":
+        raise HTTPException(409, "This file has already started.")
+    body = await request.json()
+    pages = {int(p) for p in body.get("pages", []) if str(p).isdigit()}
+    pages = {p for p in pages if 1 <= p <= job["pages"]}
+    if not pages:
+        raise HTTPException(400, "Choose at least one part to check.")
+    job["skip"] = sorted(p - 1 for p in range(1, job["pages"] + 1) if p not in pages)
+    job["left_out"] = ranges(sorted(set(range(1, job["pages"] + 1)) - pages))
+    job["status"] = "queued"
     QUEUE.append(job_id)
     threading.Thread(target=process, args=(job_id,), daemon=True).start()
-    return {"id": job_id}
+    return {"started": True}
+
+
+def ranges(nums):
+    """[1, 2, 3, 7] -> '1-3, 7'"""
+    out, start = [], None
+    for i, n in enumerate(nums):
+        if start is None:
+            start = n
+        if i == len(nums) - 1 or nums[i + 1] != n + 1:
+            out.append(f"{start}-{n}" if n > start else str(start))
+            start = None
+    return ", ".join(out)
 
 
 @app.get("/api/jobs")
@@ -216,7 +252,7 @@ def list_jobs(request: Request):
 
 
 def job_view(jid, job):
-    out = {k: v for k, v in job.items() if k not in ("dir", "user")}
+    out = {k: v for k, v in job.items() if k not in ("dir", "user", "skip")}
     out["id"] = jid
     out["expires_in"] = max(0, round((job["created"] + KEEP - time.time()) / 60))
     if job["status"] == "queued":

@@ -52,6 +52,20 @@
     </details>
   </div>
 </main>
+<div class="modal" id="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title">What should TieOut check?</h2>
+    <p class="muted small" id="modal-file"></p>
+    <p class="muted small">TieOut found these parts in the PDF. Unticked pages are left out: no checks and no
+      tickmarks. Correct a page range if a part was split wrongly.</p>
+    <div id="modal-sections"></div>
+    <div class="note bad" id="modal-err" hidden></div>
+    <div class="actions" style="margin-top:14px">
+      <button class="primary" id="modal-go">Run tie-out</button>
+      <button id="modal-cancel">Cancel upload</button>
+    </div>
+  </div>
+</div>
 <footer>{{APP}} checks arithmetic and references. It does not replace review and judgement.</footer>
 <script src="/static/app.js"></script>
 </body>
