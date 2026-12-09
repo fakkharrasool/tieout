@@ -149,6 +149,11 @@ def static(name: str):
     return FileResponse(f)
 
 
+@app.get("/login")
+def login_page():
+    return RedirectResponse("/", 303)          # typed or bookmarked /login: show the login page
+
+
 @app.post("/login")
 def login(request: Request, user: str = Form(...), password: str = Form(...)):
     u = users()
