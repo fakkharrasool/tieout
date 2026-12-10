@@ -217,20 +217,50 @@ def ocr_page(doc, pno, f=1.0):
         k = 72 / OCR_DPI
         out = []
         for i, txt in enumerate(d["text"]):
-            txt = clean_token(txt or "")
-            if not txt or float(d["conf"][i]) < 30:
-                continue
+            txt = clean_token(re.sub(r"^[~—–=_-]+(?=\(?\d{1,3},\d{3})", "", txt or ""))
+            conf = float(d["conf"][i])
+            if conf < 60 and re.fullmatch(r"\(?\d{3}(,\d{3})+\)?", txt):
+                txt = leading_one(im, d["left"][i], d["top"][i], d["width"][i], d["height"][i], txt)
+            if not txt or conf < 30 and not (conf >= 0 and re.fullmatch(r"\(?\d{1,3}(,\d{3})+\)?", txt)):
+                continue                          # keep a clean figure even when Tesseract is unsure of it
             x0, y0 = d["left"][i] * k, d["top"][i] * k
             out.append({"text": txt, "x0": x0, "x1": x0 + d["width"][i] * k, "top": y0,
                         "bottom": y0 + d["height"][i] * k, "fontname": "OCR", "upright": True})
         return out
 
-    words = read(img)
+    def read_with_title(im):
+        out = read(im)
+        band = int(im.size[1] * 0.15)                # a full-page read can drop a large, thin title line:
+        top = read(im.crop((0, 0, im.size[0], band)))  # read the top of the page on its own as well
+        cut = band * 72 / OCR_DPI
+        if len(" ".join(w["text"] for w in top)) > len(" ".join(w["text"] for w in out if w["bottom"] <= cut)):
+            out = top + [w for w in out if w["top"] >= cut]
+        return out
+
+    words = read_with_title(img)
     angle = table_skew(words)
     read_pdf.page_rotation[pno] = angle
     if angle:                                     # a tilted table: straighten the scan and read it again
-        words = read(img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=255))
+        words = read_with_title(img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=255))
     return words
+
+
+def leading_one(im, l, t, w, h, txt):
+    """Thin fonts lose a leading "1," ("1,499,085,072" read as "499,085,072"). Re-read the figure on its own,
+    a little wider to the left, without the light shading and without a box border; take the "1" if found."""
+    digits = re.sub(r"\D", "", txt)
+    for m in (40, 100):
+        crop = im.crop((max(0, l - m), max(0, t - 15), l + w + 15, t + h + 15)).point(lambda v: 255 if v > 170 else 0)
+        a = np.asarray(crop) < 128
+        tall = [x for x in range(min(m, a.shape[1])) if a[:, x].mean() > 0.85]
+        if tall:                                       # a box border on the left - cut it off
+            crop = crop.crop((tall[-1] + 3, 0, crop.width, crop.height))
+        crop = crop.resize((crop.width * 3, crop.height * 3))
+        r = pytesseract.image_to_string(crop, config="--psm 7 -c tessedit_char_whitelist=0123456789,()")
+        if re.sub(r"\D", "", r) == "1" + digits:
+            n = "{:,}".format(int("1" + digits))
+            return "(" + n + ")" if txt.startswith("(") else n
+    return txt
 
 
 def align_labels(words):
@@ -300,7 +330,10 @@ def needs_ocr(page, words):
     area = float(page.width * page.height)
     img = sum(max(0, min(im["x1"], page.width) - max(im["x0"], 0)) *
               max(0, min(im["bottom"], page.height) - max(im["top"], 0)) for im in page.images)
-    return img / area > 0.3 and len(words) < 60
+    if len(words) >= 60:
+        return False
+    # a scan, or text drawn as outlines (shapes, no font) - both have to be read from the picture
+    return img / area > 0.3 or len(page.curves) > 400
 
 
 def split_panels(words):
@@ -511,8 +544,9 @@ def read_pdf(path, skip=None):
             if pno in skip:
                 pages_words.append([])                    # left out by the user: no checks, no marks
                 continue
-            ws = [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
-                  if w.get("upright", True) and w.get("size", 9) > 5.2]
+            no_text = doc is not None and doc[pno].get_textpage().count_chars() == 0
+            ws = [] if no_text else [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
+                                     if w.get("upright", True) and w.get("size", 9) > 5.2]
             if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]) or read_pdf.legend_pages:
                 read_pdf.legend_pages.add(pno)            # a legend page from an earlier run - ignore it
                 pages_words.append([])
@@ -522,7 +556,7 @@ def read_pdf(path, skip=None):
             ws = join_split_numbers([w for w in ws if w["text"]])
             f = 595.0 / float(p.width) if float(p.width) > 1500 else 1.0   # a scan saved at 1 pt per pixel
             read_pdf.page_scale[pno] = f
-            if doc is not None and needs_ocr(p, ws):
+            if no_text or doc is not None and needs_ocr(p, ws):    # no text layer: a scan, or text drawn as shapes
                 ws = align_labels(ocr_page(doc, pno, f))
                 ocr_pages.add(pno)
             elif f != 1.0:
@@ -2059,8 +2093,12 @@ def scan_sections(path):
     """A quick look at each page (no OCR) to name the parts of the PDF, for the user to choose what to check.
     Returns [{"label", "scope", "kind", "pages": [first, last] (1-based), "check": default tick}]."""
     kinds = []
+    doc = pdfium.PdfDocument(path) if HAVE_OCR else None
     with pdfplumber.open(path) as pdf:
         for pno, p in enumerate(pdf.pages):
+            if doc is not None and doc[pno].get_textpage().count_chars() == 0:     # no text layer - don't parse it (slow on outlines)
+                kinds.append(("Scanned pages", "", "scan"))
+                continue
             ws = [w for w in p.extract_words() if w.get("upright", True)]
             rows = group_rows(ws)
             heads = [" ".join(w["text"] for w in r) for r in rows[:10]]
