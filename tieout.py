@@ -24,6 +24,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import math
+import numpy as np
+from PIL import Image
 import pdfplumber
 try:
     import pypdfium2 as pdfium
@@ -96,11 +99,16 @@ class Line:
         lab = self.label.strip().lower()
         if not lab:
             return True
+        if re.match(r"(equity holders|owners|shareholders|holders) of|non[- ]controlling interests?$|"
+                    r"attributable to|(profit|loss|gain) on ", lab):
+            return False                      # attribution lines / "profit on deposits" are items, not totals
         letters = re.sub(r"[^A-Za-z]", "", self.label)
-        if letters and letters.isupper() and len(letters) > 3:
-            return True
-        if re.match(r"other comprehensive .*net of tax", lab):
-            return True                       # OCI subtotal: "Other comprehensive income - net of tax"
+        if letters and letters.isupper() and len(letters) > 3 and not getattr(self, "caps_style", False):
+            return True                       # a capitalised caption among normal-case items is a total
+        if re.match(r"other comprehensive .*net of tax", lab) or re.match(
+                r"other comprehensive (income|loss|\(loss\)|income\s*/\s*\(loss\)|\(loss\)\s*/\s*income)"
+                r" for the (year|period)", lab):
+            return True                       # OCI subtotal: "Other comprehensive income - net of tax / for the year"
         if re.match(r"(less:?\s*)?closing (stock|inventor)", lab):
             return False                      # "Closing stock of finished goods" is a deduction, not a total
         return lab.startswith(TOTAL_WORDS)
@@ -166,23 +174,107 @@ def clean_token(t):
     return t
 
 
-def ocr_page(doc, pno):
-    """Read a scanned page with Tesseract; return words in PDF points, like pdfplumber's."""
+def table_skew(words):
+    """Tilt (degrees) of a scanned table, from its figures: on one row the right-hand column sits higher or
+    lower than the left-hand one. Uses the two fullest figure columns; 0 when straight or unclear. (A whole-page
+    measure would be fooled by a straight letterhead above a tilted table pasted as a picture.)"""
+    figs = [w for w in words if is_value_token(w["text"]) and "," in w["text"]]
+    if len(figs) < 8:
+        return 0.0
+    cols = []
+    for w in sorted(figs, key=lambda w: w["x1"]):
+        if cols and w["x1"] - cols[-1][-1]["x1"] <= 15:
+            cols[-1].append(w)
+        else:
+            cols.append([w])
+    cols = sorted(sorted(cols, key=len)[-2:], key=lambda c: c[0]["x1"])
+    if len(cols) < 2 or min(len(c) for c in cols) < 4:
+        return 0.0
+    mid = lambda w: (w["top"] + w["bottom"]) / 2
+    slopes = []
+    for a in cols[0]:
+        b = min(cols[1], key=lambda b: abs(mid(b) - mid(a)))
+        dx = b["x1"] - a["x1"]
+        if abs(mid(b) - mid(a)) < 6 and dx > 20:
+            slopes.append((mid(b) - mid(a)) / dx)
+    if len(slopes) < 4:
+        return 0.0
+    slopes.sort()
+    angle = math.degrees(math.atan(slopes[len(slopes) // 2]))
+    return round(angle, 2) if 0.3 <= abs(angle) <= 6 else 0.0
+
+
+def ocr_page(doc, pno, f=1.0):
+    """Read a scanned page with Tesseract; return words in PDF points, like pdfplumber's. f scales an
+    oversized page (a scan saved with one point per pixel) to A4 units."""
     page = doc[pno]
     l, b, r, t = page.get_mediabox()
     page.set_cropbox(l, b, r, t)                                # read the whole page, not just the visible crop
-    img = page.render(scale=OCR_DPI / 72).to_pil().convert("L")
-    d = pytesseract.image_to_data(img, config="--psm 6", output_type=pytesseract.Output.DICT)
-    k = 72 / OCR_DPI
-    words = []
-    for i, txt in enumerate(d["text"]):
-        txt = clean_token(txt or "")
-        if not txt or float(d["conf"][i]) < 30:
-            continue
-        x0, y0 = d["left"][i] * k, d["top"][i] * k
-        words.append({"text": txt, "x0": x0, "x1": x0 + d["width"][i] * k, "top": y0,
-                      "bottom": y0 + d["height"][i] * k, "fontname": "OCR", "upright": True})
+    img = page.render(scale=OCR_DPI / 72 * f).to_pil().convert("L")
+
+    def read(im):
+        d = pytesseract.image_to_data(im, config="--psm 6", output_type=pytesseract.Output.DICT)
+        k = 72 / OCR_DPI
+        out = []
+        for i, txt in enumerate(d["text"]):
+            txt = clean_token(txt or "")
+            if not txt or float(d["conf"][i]) < 30:
+                continue
+            x0, y0 = d["left"][i] * k, d["top"][i] * k
+            out.append({"text": txt, "x0": x0, "x1": x0 + d["width"][i] * k, "top": y0,
+                        "bottom": y0 + d["height"][i] * k, "fontname": "OCR", "upright": True})
+        return out
+
+    words = read(img)
+    angle = table_skew(words)
+    read_pdf.page_rotation[pno] = angle
+    if angle:                                     # a tilted table: straighten the scan and read it again
+        words = read(img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=255))
     return words
+
+
+def align_labels(words):
+    """On a scanned statement the captions can sit lower than their figures, and even run at a different line
+    spacing (a table pasted as a picture). Find the stretch and shift (y' = a*y + b) that best brings the caption
+    rows onto the figure rows, and apply it to the caption words, if it clearly helps."""
+    figs = [w for w in words if is_value_token(w["text"]) and ("," in w["text"] or "(" in w["text"])]
+    if len(figs) < 6:
+        return words
+    first_fig = min(w["x0"] for w in figs)
+    labels = [w for w in words if has_letters(w["text"]) and w["x1"] < first_fig - 5]
+    if len(labels) < 6:
+        return words
+    fig_rows = sorted({round((w["top"] + w["bottom"]) / 2, 1) for w in figs})
+    lab_rows = sorted({round((w["top"] + w["bottom"]) / 2, 1) for w in labels})
+    gap = sorted(b - a for a, b in zip(fig_rows, fig_rows[1:]) if b - a > 2)
+    row_h = gap[len(gap) // 2] if gap else 12
+    F = np.array(fig_rows)
+    L = np.array(lab_rows)
+    y0 = float(L.min())                                   # stretch about the first caption
+
+    def cost(a, b):
+        y = (L - y0) * a + y0 + b
+        return float(np.minimum(np.abs(y[:, None] - F[None, :]).min(axis=1), row_h / 2).sum())
+
+    base = cost(1.0, 0.0)
+    best = (base, 1.0, 0.0)
+    for a in np.arange(0.85, 1.25, 0.01):
+        for b in np.arange(-1.5 * row_h, 1.5 * row_h, 0.25):
+            c = cost(a, b)
+            if c < best[0] - 1e-9:
+                best = (c, float(a), float(b))
+    c, a, b = best
+    if c > 0.6 * base or (abs(a - 1) < 0.005 and abs(b) < 1.5):
+        return words
+    ids = {id(w) for w in labels}
+    out = []
+    for w in words:
+        if id(w) in ids:
+            mid = (w["top"] + w["bottom"]) / 2
+            new = (mid - y0) * a + y0 + b
+            w = dict(w, top=w["top"] + new - mid, bottom=w["bottom"] + new - mid)
+        out.append(w)
+    return out
 
 
 def without_overlapping_spaces(page):
@@ -255,7 +347,8 @@ def page_columns(rows):
     toks = []
     for ws in rows:
         last_alpha = max((i for i, w in enumerate(ws) if has_letters(w["text"])), default=-1)
-        toks += [w for w in ws[last_alpha + 1:] if is_value_token(w["text"]) and len(w["text"]) >= 3]
+        toks += [w for w in ws[last_alpha + 1:] if is_value_token(w["text"]) and len(w["text"]) >= 3
+                 and not NOTEREF_RE.match(w["text"])]          # "27.2", "34.6" are note numbers, not figures
 
     def clusters(edge):
         xs = sorted(w[edge] for w in toks)
@@ -265,7 +358,8 @@ def page_columns(rows):
                 out[-1].append(x)
             else:
                 out.append([x])
-        return [c for c in out if len(c) >= 3]
+        need = 3 if len(toks) >= 20 else 2           # a short statement (e.g. OCI) has few figures per column
+        return [c for c in out if len(c) >= need]
 
     best = None
     for edge in ("x1", "x0"):
@@ -293,14 +387,15 @@ def title_of(text, loose=False):
     letters = re.sub(r"[^A-Za-z]", "", text)
     if loose and len(text) < 90 and re.match(r"^notes to the (condensed )?(interim )?(consolidated )?"
                                              r"(financial statements|accounts)\b", text.strip(), re.I):
-        return ("Consolidated" if "consolidated" in text.lower() else "Company"), "Notes"
+        return ("Consolidated" if re.search(r"(?<!un)consolidated", text.lower()) else "Company"), "Notes"
     if loose and len(text) < 90 and STMT_RE.match(text.strip()):
         letters = letters.upper()
         text = text.upper()
     if not letters or not letters.isupper():
         return None
     t = text.upper()
-    scope = "Consolidated" if "CONSOLIDATED" in t or t.strip().startswith("GROUP ") else "Company"
+    scope = "Consolidated" if (re.search(r"(?<!UN)CONSOLIDATED", t) or t.strip().startswith("GROUP ")) \
+        else "Company"                         # "UNCONSOLIDATED" statements are the company's own
     if "NOTES TO THE" in t:
         return scope, "Notes"
     if "STATEMENT" not in t and "BALANCE SHEET" not in t and "ACCOUNT" not in t and not \
@@ -388,12 +483,29 @@ def unspill(results, spill):
                 r.box = (r.box[0] - offset, r.box[1], r.box[2] - offset, r.box[3])
 
 
+def join_split_numbers(ws):
+    """'2 ,060,564' / '3 ,093,972': a figure broken by a stray space after its first digits. Join a short digit
+    group to a following ',ddd' group on the same line when they almost touch."""
+    ws = sorted(ws, key=lambda w: (round(w["top"]), w["x0"]))
+    out = []
+    for w in ws:
+        p = out[-1] if out else None
+        if (p and re.fullmatch(r"\(?\d{1,3}", p["text"]) and re.fullmatch(r",\d{3}(,\d{3})*(\.\d+)?\)?", w["text"])
+                and abs(p["top"] - w["top"]) < 2 and 0 <= w["x0"] - p["x1"] < 4):
+            out[-1] = dict(p, text=p["text"] + w["text"], x1=w["x1"], bottom=max(p["bottom"], w["bottom"]))
+        else:
+            out.append(w)
+    return out
+
+
 def read_pdf(path, skip=None):
     pages_words, ocr_pages = [], set()
     with pdfplumber.open(path) as pdf:
         heights = [float(p.height) for p in pdf.pages]
         doc = pdfium.PdfDocument(path) if HAVE_OCR else None
         read_pdf.legend_pages = set()
+        read_pdf.page_scale = {}
+        read_pdf.page_rotation = {}
         skip = set(skip or ())
         for pno, p in enumerate(pdf.pages):
             if pno in skip:
@@ -407,12 +519,16 @@ def read_pdf(path, skip=None):
                 continue
             for w in ws:
                 w["text"] = clean_token(w["text"])
-            ws = [w for w in ws if w["text"]]
+            ws = join_split_numbers([w for w in ws if w["text"]])
+            f = 595.0 / float(p.width) if float(p.width) > 1500 else 1.0   # a scan saved at 1 pt per pixel
+            read_pdf.page_scale[pno] = f
             if doc is not None and needs_ocr(p, ws):
-                ws = ocr_page(doc, pno)
+                ws = align_labels(ocr_page(doc, pno, f))
                 ocr_pages.add(pno)
+            elif f != 1.0:
+                ws = [dict(w, x0=w["x0"] * f, x1=w["x1"] * f, top=w["top"] * f, bottom=w["bottom"] * f) for w in ws]
             pages_words.append(ws)
-        widths = [float(p.width) for p in pdf.pages]
+        widths = [float(p.width) * read_pdf.page_scale.get(i, 1.0) for i, p in enumerate(pdf.pages)]
     read_pdf.spill = merge_spilled_pages(pages_words, widths, ocr_pages)
     read_pdf.ocr_pages = ocr_pages
     read_pdf.page_words = pages_words
@@ -423,6 +539,16 @@ def read_pdf(path, skip=None):
     read_pdf.section_mode = sections
     lines, scope, statement, note_no = [], "Company", None, None
     for pno, page_words in enumerate(pages_words):
+      # the title runs across the page, over both halves of a side-by-side statement: find it first
+      for ws in group_rows(page_words)[:8]:
+          head = " ".join(w["text"] for w in ws)
+          t = title_of(head) or (title_of(head, loose=True) if not re.search(r"\d\s*(onwards)?$", head)
+                                 and len(ws) <= 12 else None)
+          if t and ws[0]["top"] < 260:
+              if t != (scope, statement):
+                  scope, statement = t
+                  note_no = None
+              break
       for words in split_panels(page_words):
         rows = group_rows(words)
         cols = page_columns(rows)
@@ -432,7 +558,7 @@ def read_pdf(path, skip=None):
             head = " ".join(w["text"] for w in ws)
             t = title_of(head) or (title_of(head, loose=True) if not re.search(r"\d\s*(onwards)?$", head)
                                    and len(ws) <= 12 else None)
-            if t and ws[0]["top"] < 160:
+            if t and ws[0]["top"] < 260:            # below a logo / letterhead on scanned filings
                 if t != (scope, statement):
                     scope, statement = t
                     note_no = None
@@ -724,6 +850,35 @@ CF_OUT_RE = re.compile(
     r"net decrease in cash)", re.I)
 
 
+def drop_memo_lines(lines):
+    """'Authorised share capital - 250,000,000 ordinary shares of Rs 10 each  2,500,000' is a memo line on the
+    balance sheet, not part of equity: keep it out of every total (it gets no tick)."""
+    memo = False
+    for l in lines:
+        if l.statement != "Statement of financial position":
+            memo = False
+            continue
+        lab = l.label.lower()
+        if re.search(r"authori[sz]ed (share )?capital", lab):
+            memo = True
+        elif re.search(r"issued|paid[- ]up|reserves|total|liabilities|assets", lab):
+            memo = False
+        if memo and l.values:
+            l.values, l.boxes = {}, {}
+
+
+def mark_caps_style(lines):
+    """Some statements print every caption in capitals ("REVENUE", "COST OF SALES"). There capitals say nothing
+    about totals: flag those statements so only 'total'-type words and blank captions count as totals."""
+    for key, bl in blocks_by([l for l in lines if l.statement != "Notes" and l.values and l.label.strip()],
+                             lambda l: (l.scope, l.statement, l.page)).items():
+        caps = [l for l in bl if re.sub(r"[^A-Za-z]", "", l.label).isupper()]
+        if len(bl) >= 5 and len(caps) >= 0.6 * len(bl):
+            for l in lines:
+                if (l.scope, l.statement, l.page) == key:
+                    l.caps_style = True
+
+
 def apply_unsigned_signs(lines):
     """P&L, comprehensive income and cash flow blocks without a single bracketed figure are 'unsigned':
     deductions are shown as positive numbers. Give those lines a negative sign so totals can be cast."""
@@ -792,30 +947,47 @@ def balance_check(lines, results):
                                       "" if ok else "Statement of financial position does not balance"))
 
 
+def soce_subtotal_columns(rows, keys):
+    """Columns of an equity statement that are sub-totals of the columns just before them (capital reserves
+    total, total reserves, equity attributable to owners): {column: [the columns it adds up]}. A column counts
+    when it equals that sum on every row with figures in it (at least two such rows)."""
+    subs = {}
+    for j in range(2, len(keys) - 1):
+        for st in range(j - 2, -1, -1):
+            run = [k for k in keys[st:j] if k not in subs]
+            if len(run) < 2:
+                continue
+            used = [r for r in rows if any(r.values.get(k) for k in keys[st:j + 1])]
+            if len(used) >= 2 and all(abs(sum(r.values.get(k, 0) for k in run) - r.values.get(keys[j], 0)) <= TOL
+                                      for r in used):
+                subs[keys[j]] = run
+                break
+    return subs
+
+
 def cross_cast_soce(lines, results):
-    """Each row: the last column is the total. Where a middle column is itself a sub-total
-    (e.g. equity attributable to owners, before non-controlling interest), check it too."""
-    for ln in lines:
-        if ln.statement != "Statement of changes in equity" or len(ln.values) < 3:
-            continue
-        keys = sorted(ln.values)
-        vals = [ln.values[k] for k in keys]
-        where = f"{ln.scope} - changes in equity"
-        item = ln.label or "(subtotal)"
-        total_k = keys[-1]
-        sub_i = None
-        for i in range(2, len(vals) - 1):              # a middle column equal to the columns before it
-            if abs(sum(vals[:i]) - vals[i]) <= TOL and vals[i] != 0:
-                sub_i = i
-        if sub_i is not None:
-            expected = vals[sub_i] + sum(vals[sub_i + 1:-1])
-            results.append(Result("Cross-cast", where, item, "Owners' total column", vals[sub_i],
-                                  sum(vals[:sub_i]), True, ln.page, ln.boxes[keys[sub_i]]))
-        else:
-            expected = sum(vals[:-1])
-        ok = abs(expected - vals[-1]) <= TOL
-        results.append(Result("Cross-cast", where, item, "Total column", vals[-1], expected, ok, ln.page,
-                              ln.boxes[total_k], "" if ok else "Row total does not equal the sum of the columns"))
+    """Each row: the last column is the total of the columns before it. Sub-total columns (capital reserves,
+    total reserves, equity attributable to owners) are checked too and not counted twice."""
+    soce = [l for l in lines if l.statement == "Statement of changes in equity" and len(l.values) >= 3]
+    for (scope, page), rows in blocks_by(soce, lambda l: (l.scope, l.page)).items():
+        keys = sorted({k for r in rows for k in r.values})
+        subs = soce_subtotal_columns(rows, keys)
+        for ln in rows:
+            where = f"{ln.scope} - changes in equity"
+            item = ln.label or "(subtotal)"
+            rk = sorted(ln.values)
+            total_k = rk[-1]
+            for sk, run in subs.items():
+                if sk in ln.values and sk != total_k:
+                    exp = sum(ln.values.get(k, 0) for k in run)
+                    ok = abs(exp - ln.values[sk]) <= TOL
+                    results.append(Result("Cross-cast", where, item, "Sub-total column", ln.values[sk], exp, ok,
+                                          ln.page, ln.boxes[sk], "" if ok else "Sub-total column does not add up"))
+            base = [k for k in rk[:-1] if k not in subs]
+            expected = sum(ln.values[k] for k in base)
+            ok = abs(expected - ln.values[total_k]) <= TOL
+            results.append(Result("Cross-cast", where, item, "Total column", ln.values[total_k], expected, ok,
+                                  ln.page, ln.boxes[total_k], "" if ok else "Row total does not equal the sum of the columns"))
 
 
 # ------------------------------------------------------------------ statement of changes in equity
@@ -831,9 +1003,24 @@ TCI_RE = re.compile(r"^total comprehensive (income|loss|\(loss\))", re.I)
 
 def current_cols(ln):
     """Keys of the current and comparative period: a P&L with quarter and cumulative columns (four figures)
-    compares on the cumulative pair."""
+    compares on the cumulative pair - first or last, whichever the statement uses (cum_first)."""
     keys = sorted(ln.values)
-    return (keys[2], keys[3]) if len(keys) == 4 else (keys[0], keys[1] if len(keys) > 1 else None)
+    if len(keys) == 4:
+        return (keys[0], keys[1]) if getattr(ln, "cum_first", False) else (keys[2], keys[3])
+    return (keys[0], keys[1] if len(keys) > 1 else None)
+
+
+def mark_cumulative_columns(lines):
+    """Quarter + cumulative P&Ls put the cumulative (six/nine months) pair first or last. The cumulative figures
+    are the larger ones on most lines: vote per statement and flag the lines (ln.cum_first)."""
+    four = [l for l in lines if len(l.values) == 4 and l.statement != "Notes"]
+    for key, bl in blocks_by(four, lambda l: (l.scope, l.statement)).items():
+        votes = 0
+        for l in bl:
+            v = [abs(l.values[k]) for k in sorted(l.values)]
+            votes += v[0] + v[1] - v[2] - v[3]          # weighted: small OCI items must not outvote the totals
+        for l in bl:
+            l.cum_first = votes > 0
 
 
 def vec_sum(rows, keys):
@@ -866,7 +1053,7 @@ def vertical_equity(lines, scope, soce, results):
             continue
         moves, run = [], []
         for r in soce[a + 1:b]:                    # movements; a subtotal of the rows above is not counted twice
-            blank = not r.label.strip() or r.label.lower().startswith("total")
+            blank = not re.search(r"[A-Za-z]", r.label) or r.label.lower().startswith("total")
             if run and (blank or (len(run) > 1 and all(abs(r.values.get(k, 0) - sum(x.values.get(k, 0) for x in run))
                                                        <= TOL for k in keys))):
                 run = []
@@ -937,20 +1124,29 @@ def equity_ties(lines, results):
         for a, b in blocks:
             moves, run = [], []
             for r in soce[a + 1:b]:
-                blank = not r.label.strip() or r.label.lower().startswith("total")
+                blank = not re.search(r"[A-Za-z]", r.label) or r.label.lower().startswith("total")
                 if run and (blank or (len(run) > 1 and all(abs(r.values.get(k, 0) - vec_sum(run, [k])[k]) <= TOL
                                                            for k in keys))):
                     run = []
                     continue
                 moves.append(r)
                 run.append(r)
-            for k in keys:
-                if k not in soce[b].values:
-                    continue
-                exp = soce[a].values.get(k, 0) + sum(r.values.get(k, 0) for r in moves)
-                ok = abs(exp - soce[b].values[k]) <= TOL
-                add(soce[b], k, exp, ok, "" if ok else "Closing balance is not opening balance plus the movements",
-                    check="Casting")
+            exps = {k: soce[a].values.get(k, 0) + sum(r.values.get(k, 0) for r in moves)
+                    for k in keys if k in soce[b].values}
+            diff = {k: soce[b].values[k] - e for k, e in exps.items()}
+            shifted = set()
+            ks = sorted(diff)
+            for k1, k2 in zip(ks, ks[1:]):              # +x in one column, -x in the next: a figure read one
+                if abs(diff[k1]) > TOL and abs(diff[k1] + diff[k2]) <= TOL:     # column off, not an error
+                    shifted |= {k1, k2}
+            for k, exp in exps.items():
+                ok = abs(diff[k]) <= TOL
+                if not ok and k in shifted:
+                    add(soce[b], k, exp, None, "A figure above seems to sit one column off (the next column "
+                        "differs by the same amount) - check the columns", check="Casting")
+                else:
+                    add(soce[b], k, exp, ok, "" if ok else "Closing balance is not opening balance plus the movements",
+                        check="Casting")
 
         # 2. profit and other comprehensive income agree to the P&L and the statement of comprehensive income
         pl = [l for l in lines if l.scope == scope and l.values and PROFIT_RE.match(l.label.strip())
@@ -1493,7 +1689,7 @@ def report_pages():
         heads = [row_text(ws)[0].upper() for ws in rows[:8] if len(ws) <= 10]
         if any("REPORT" in h and ("AUDITOR" in h or "REVIEW REPORT" in h) for h in heads):
             top = " ".join(row_text(ws)[0] for ws in rows[:25]).lower()
-            out[pno] = "Consolidated" if "consolidated" in top else "Company"
+            out[pno] = "Consolidated" if re.search(r"(?<!un)consolidated", top) else "Company"
     for pno in sorted(out):                     # a report runs on to the next page until the statements start
         nxt = pno + 1
         if nxt not in out and read_pdf.page_ctx.get(nxt, (None, None))[1] is None and nxt < len(read_pdf.page_words):
@@ -1885,7 +2081,8 @@ def scan_sections(path):
                 for h, r in zip(heads, rows[:10]):
                     if "REPORT" in h.upper() and ("AUDITOR" in h.upper() or "REVIEW REPORT" in h.upper()) and len(r) <= 10:
                         top = " ".join(heads).lower()
-                        kind = ("Auditor's report", "Consolidated" if "consolidated" in top else "Company", "report")
+                        kind = ("Auditor's report", "Consolidated" if re.search(r"(?<!un)consolidated", top)
+                                else "Company", "report")
                         break
                     if re.search(r"(?<![\d,])\d{1,3}\s*$", h) and re.search(r"statement|notes?\b", h, re.I) and len(r) > 3:
                         continue                         # a contents entry ending in its page number
@@ -1923,6 +2120,9 @@ def run(current, prior=None, skip=None):
     """skip: page numbers (0-based) of the current file to leave out, e.g. the directors' report."""
     lines = read_pdf(current, skip)
     cur_spill = getattr(read_pdf, "spill", {})
+    drop_memo_lines(lines)
+    mark_caps_style(lines)
+    mark_cumulative_columns(lines)
     apply_unsigned_signs(lines)
     summary_cash_flow_items(lines)
     results = []
@@ -1950,15 +2150,20 @@ def run(current, prior=None, skip=None):
     check_report(results, rd)
     check_placeholders(results)
     if prior:
-        saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages)
+        saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages, read_pdf.page_scale,
+                 read_pdf.legend_pages, getattr(read_pdf, "spill", {}), read_pdf.page_rotation)
         cur_interim = is_interim()
         cur_text = text_comparatives()
         prior_lines = read_pdf(prior)
+        drop_memo_lines(prior_lines)
+        mark_caps_style(prior_lines)
+        mark_cumulative_columns(prior_lines)
         apply_unsigned_signs(prior_lines)
         summary_cash_flow_items(prior_lines)
         same_period = is_interim() == cur_interim
         prior_text, prior_date = text_comparatives(), reporting_date()
-        read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages = saved
+        (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages, read_pdf.page_scale,
+         read_pdf.legend_pages, read_pdf.spill, read_pdf.page_rotation) = saved
         prior_year(lines, prior_lines, results, same_period, prior_date)
         check_text_comparatives(cur_text, prior_text, prior_date, same_period, results)
     unspill(results, cur_spill)
@@ -2186,6 +2391,15 @@ def write_marked_pdf(src, results, path, source_name=None):
             continue
         w, h = float(page.mediabox.width), float(page.mediabox.height)
         c = canvas.Canvas(str(tmp), pagesize=(w, h))
+        f = getattr(read_pdf, "page_scale", {}).get(pno, 1.0)
+        if f != 1.0:                                      # marks were placed in A4 units: scale up to the page
+            c.scale(1 / f, 1 / f)
+            w, h = w * f, h * f
+        rot = getattr(read_pdf, "page_rotation", {}).get(pno, 0.0)
+        if rot:                                           # the scan was straightened for reading: turn the marks
+            c.translate(w / 2, h / 2)                     # back to the page as it is printed
+            c.rotate(-rot)
+            c.translate(-w / 2, -h / 2)
         groups = {}
         for r in marks:                                   # all checks on one figure share one mark
             k = (round(r.box[2]), round(r.box[1]))
@@ -2216,7 +2430,7 @@ def write_marked_pdf(src, results, path, source_name=None):
         del writer.pages[pno]                       # drop the legend from an earlier run
     first = writer.pages[0]
     size = (float(first.mediabox.width), float(first.mediabox.height))
-    if size[0] > size[1]:
+    if size[0] > size[1] or size[0] > 1500:
         size = (595.0, 842.0)
     legend_pages(tmp, results, source_name or src, size)
     for pg in PdfReader(str(tmp)).pages:
