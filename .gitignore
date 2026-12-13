@@ -3,3 +3,10 @@ usage_log.csv
 output/
 output_ffc/
 __pycache__/
+tmp_*.pdf
+c[0-9]*.txt
+r[0-9]*.txt
+s[0-9]*.txt
+cancel_test.py
+run_test.py
+mech_test.py

@@ -84,11 +84,19 @@ def sweeper():
     while True:
         time.sleep(60)
         for jid, job in list(JOBS.items()):
-            if time.time() - job["created"] > KEEP and job["status"] in ("done", "failed", "choose", "reading"):
+            cancelled = job.get("cancel")
+            force = cancelled and time.time() - job.get("cancel_at", 0) > 120   # stuck on one page: drop it anyway
+            if force or (time.time() - job["created"] > KEEP
+                         and job["status"] in ("done", "failed", "choose", "reading", "cancelling")):
                 delete_job(jid)
 
 
 threading.Thread(target=sweeper, daemon=True).start()
+
+
+class Cancelled(BaseException):
+    """Raised from the engine's progress hook when the user cancels. BaseException, not Exception, so the
+    engine's `except Exception: pass` around the hook cannot swallow it."""
 
 
 def prepare(job_id):
@@ -100,16 +108,29 @@ def prepare(job_id):
         if job_id not in JOBS:
             return                                             # deleted while it was waiting
         d = Path(job["dir"])
-        tieout.PROGRESS = lambda stage, done, total: job.update(stage=stage, stage_done=done, stage_total=total)
+
+        def hook(stage, done, total):
+            if job.get("cancel"):
+                raise Cancelled
+            job.update(stage=stage, stage_done=done, stage_total=total)
+
+        tieout.PROGRESS = hook
         try:
             sections = tieout.scan_sections(str(d / "current.pdf"))
             stats = dict(getattr(tieout.scan_sections, "stats", {}) or {})
+        except Cancelled:
+            delete_job(job_id)                                 # the user gave up waiting: drop the file
+            print(f"cancelled firm={job.get('user')} stage=scan", flush=True)
+            return
         except Exception:  # noqa: BLE001 - a PDF pdfplumber cannot open
             job.update(status="failed", stage=None,
                        error="This PDF could not be read. It may be damaged or password protected.")
             return
         finally:
             tieout.PROGRESS = None
+        if job.get("cancel"):
+            delete_job(job_id)
+            return
         job.update(status="choose", sections=sections, stage=None, stage_done=None, stage_total=None,
                    pages=sections[-1]["pages"][1] if sections else stats.get("pages", 0),
                    text_pages=stats.get("text"))
@@ -124,11 +145,19 @@ def process(job_id):
             QUEUE.remove(job_id)
         if job_id not in JOBS:
             return
+        if job.get("cancel"):                                  # cancelled while it was waiting for the engine
+            delete_job(job_id)
+            return
         job["status"], job["started"] = "running", time.time()
         job.update(stage="read", stage_done=0, stage_total=job.get("pages") or 0)
         d = Path(job["dir"])
         cur, pri = d / "current.pdf", (d / "prior.pdf" if (d / "prior.pdf").exists() else None)
-        tieout.PROGRESS = lambda stage, done, total: job.update(stage=stage, stage_done=done, stage_total=total)
+        def hook(stage, done, total):
+            if job.get("cancel"):                              # checked once per page, so Cancel lands within a page
+                raise Cancelled
+            job.update(stage=stage, stage_done=done, stage_total=total)
+
+        tieout.PROGRESS = hook
         try:
             with pdfplumber.open(cur) as pdf:
                 job["pages"] = len(pdf.pages)
@@ -141,6 +170,10 @@ def process(job_id):
                 print(f"too many scanned pages firm={job['user']} pages={job['pages']}", flush=True)
                 return
             results, _ = tieout.run(str(cur), str(pri) if pri else None, skip=job.get("skip"))
+            if job.get("cancel"):
+                delete_job(job_id)
+                print(f"cancelled firm={job.get('user')} stage=run", flush=True)
+                return
             ocr = sorted(p + 1 for p in getattr(tieout.read_pdf, "ocr_pages", set()))
             bad = sorted(p + 1 for p in getattr(tieout.read_pdf, "unreadable", set()))
             was_marked = bool(getattr(tieout.read_pdf, "legend_pages", set()))
@@ -180,8 +213,17 @@ def process(job_id):
                        for r in results if r.ok is not True])
             print(f"run firm={job['user']} pages={job['pages']} checks={job['checks']} "
                   f"exceptions={job['exceptions']} unreadable={len(bad)} seconds={job['seconds']}", flush=True)
+        except Cancelled:
+            delete_job(job_id)
+            print(f"cancelled firm={job.get('user')} stage=run", flush=True)
+            return
         except Exception as e:  # noqa: BLE001 - report any engine failure to the user
-            job.update(status="failed", stage=None, error=f"Could not process this file ({type(e).__name__}: {e}).")
+            msg = f"Could not process this file ({type(e).__name__}: {e})."
+            if "tesseract" in str(e).lower():
+                msg = ("This PDF is a scan or a print-to-PDF copy, so its pages have to be read with OCR - and OCR is "
+                       "not installed on this server. Upload the original text PDF, or ask your administrator to "
+                       "install Tesseract.")
+            job.update(status="failed", stage=None, error=msg)
             print(f"failed firm={job['user']} error={type(e).__name__}", flush=True)
         finally:
             tieout.PROGRESS = None
@@ -343,9 +385,15 @@ def download(request: Request, job_id: str, kind: str):
 
 @app.delete("/api/jobs/{job_id}")
 def remove(request: Request, job_id: str):
-    own_job(request, job_id)
-    if JOBS[job_id]["status"] in ("running", "reading"):
-        raise HTTPException(409, "This file is still being read or is running.")
+    """Delete a finished result - or cancel a file that is still being read or is stuck running."""
+    job = own_job(request, job_id)
+    if job["status"] in ("reading", "queued", "running"):
+        job.update(cancel=True, cancel_at=time.time(), status="cancelling", stage=None,
+                   stage_done=None, stage_total=None)
+        if job_id in QUEUE:
+            QUEUE.remove(job_id)
+        print(f"cancel requested firm={job['user']}", flush=True)
+        return {"cancelling": True}          # the worker stops at the next page and removes the file
     if job_id in QUEUE:
         QUEUE.remove(job_id)
     delete_job(job_id)

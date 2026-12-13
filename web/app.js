@@ -126,16 +126,21 @@ function renderJob(j) {
     <span class="muted small">${j.prior_name ? "with prior year: " + esc(j.prior_name) : "no prior-year file"}</span></div>`;
   if (j.status === "reading")
     return `<div class="job">${head}<p><span class="spinner"></span>Reading the PDF... ${progress(j)} ${j.elapsed ?? 0}s
-      <span class="muted small">(scanned and print-to-PDF copies take longer)</span></p></div>`;
+      <span class="muted small">(scanned and print-to-PDF copies take longer)</span></p>
+      <div class="actions"><button class="link" data-del="${j.id}">Cancel</button></div></div>`;
   if (j.status === "choose")
     return `<div class="job">${head}<p>Choose which parts of the PDF to check.</p>
       <div class="actions"><button class="primary" data-choose="${j.id}">Choose parts</button>
       <button class="link" data-del="${j.id}">Remove</button></div></div>`;
   if (j.status === "queued")
-    return `<div class="job">${head}<p><span class="spinner"></span>Waiting - number ${j.position} in the queue.</p></div>`;
+    return `<div class="job">${head}<p><span class="spinner"></span>Waiting - number ${j.position} in the queue.</p>
+      <div class="actions"><button class="link" data-del="${j.id}">Cancel</button></div></div>`;
   if (j.status === "running")
-    return `<div class="job">${head}<p><span class="spinner"></span>${j.stage === "checks" ? "Checking every figure..." : "Reading the pages..."} ${progress(j)} ${j.elapsed}s
-      <span class="muted small">(scanned pages take longer)</span></p></div>`;
+    return `<div class="job">${head}<p><span class="spinner"></span>${j.stage === "checks" ? "Checking every figure..." : "Reading the pages..."} ${progress(j)} ${j.elapsed ?? 0}s
+      <span class="muted small">(scanned pages take longer)</span></p>
+      <div class="actions"><button class="link" data-del="${j.id}">Cancel</button></div></div>`;
+  if (j.status === "cancelling")
+    return `<div class="job">${head}<p><span class="spinner"></span>Cancelling... the file is removed as soon as the current page finishes.</p></div>`;
   if (j.status === "failed")
     return `<div class="job">${head}<div class="note bad">${esc(j.error)}</div>
       <button class="link" data-del="${j.id}">Remove</button></div>`;
@@ -190,7 +195,7 @@ async function refresh() {
       openModal(jobs.find((x) => x.id === b.dataset.choose))));
     const fresh = jobs.find((x) => x.status === "choose" && !shownModal.has(x.id));
     if (fresh && $("modal").hidden) openModal(fresh);
-    busy = jobs.some((j) => ["reading", "queued", "running"].includes(j.status));
+    busy = jobs.some((j) => ["reading", "queued", "running", "cancelling"].includes(j.status));
   } catch (e) {
     if (e.message !== "logged out") message("bad", `Could not load the results: ${e.message}`);
   } finally {
