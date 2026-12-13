@@ -125,7 +125,7 @@ function renderJob(j) {
   const head = `<div class="job-head"><span class="job-name">${esc(j.name)}</span>
     <span class="muted small">${j.prior_name ? "with prior year: " + esc(j.prior_name) : "no prior-year file"}</span></div>`;
   if (j.status === "reading")
-    return `<div class="job">${head}<p><span class="spinner"></span>Reading the PDF... ${progress(j)} ${j.elapsed}s
+    return `<div class="job">${head}<p><span class="spinner"></span>Reading the PDF... ${progress(j)} ${j.elapsed ?? 0}s
       <span class="muted small">(scanned and print-to-PDF copies take longer)</span></p></div>`;
   if (j.status === "choose")
     return `<div class="job">${head}<p>Choose which parts of the PDF to check.</p>
@@ -139,6 +139,9 @@ function renderJob(j) {
   if (j.status === "failed")
     return `<div class="job">${head}<div class="note bad">${esc(j.error)}</div>
       <button class="link" data-del="${j.id}">Remove</button></div>`;
+  if (j.status !== "done")   // a page left open from an earlier version of the app: never leave the user staring at nothing
+    return `<div class="job">${head}<p><span class="spinner"></span>Working... ${j.elapsed ?? 0}s
+      <span class="muted small">(if this does not move, reload the page)</span></p></div>`;
 
   const notes = [];
   if (j.warning) notes.push(`<div class="note warn">${esc(j.warning)}</div>`);
@@ -146,22 +149,22 @@ function renderJob(j) {
   if (j.ocr_pages?.length) notes.push(`<div class="note info">${j.ocr_pages.length} scanned page(s) were read with OCR (pages ${j.ocr_pages.join(", ")}). Exceptions on these pages may be misread figures - confirm them against the PDF.</div>`);
   if (j.was_marked) notes.push(`<div class="note warn">This PDF was already tickmarked by an earlier run. Upload the original PDF for a clean copy.</div>`);
 
-  const byCheck = j.by_check.map((c) => `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.check)}</td>
+  const byCheck = (j.by_check || []).map((c) => `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.check)}</td>
     <td class="num">${c.agree}</td><td class="num">${c.exceptions}</td><td class="num">${c.review}</td></tr>`).join("");
-  const items = j.items.map((r) => `<tr><td><span class="pill ${r.status}">${r.status}</span></td><td class="num">${r.page}</td>
+  const items = (j.items || []).map((r) => `<tr><td><span class="pill ${r.status}">${r.status}</span></td><td class="num">${r.page}</td>
     <td>${esc(r.check)}</td><td>${esc(r.where)}</td><td>${esc(r.line)}</td><td>${esc(r.column)}</td>
     <td class="num">${esc(r.shown)}</td><td class="num">${esc(r.expected)}</td><td>${esc(r.comment)}</td></tr>`).join("");
 
   return `<div class="job">${head}
-    <div class="metrics">${metric("Checks run", j.checks)}${metric("Agree", j.agree, "ok")}
-      ${metric("Exceptions", j.exceptions, j.exceptions ? "bad" : "")}${metric("To review", j.review, j.review ? "warn" : "")}</div>
+    <div class="metrics">${metric("Checks run", j.checks ?? 0)}${metric("Agree", j.agree ?? 0, "ok")}
+      ${metric("Exceptions", j.exceptions ?? 0, j.exceptions ? "bad" : "")}${metric("To review", j.review ?? 0, j.review ? "warn" : "")}</div>
     ${notes.join("")}
     <div class="actions">
       <a class="btn primary" href="/api/jobs/${j.id}/pdf">Tickmarked PDF</a>
       <a class="btn" href="/api/jobs/${j.id}/xlsx">Excel report</a>
       <button class="link" data-del="${j.id}">Delete now</button>
     </div>
-    <p class="muted small">${j.pages} pages, ${j.seconds}s.${j.left_out ? ` Pages left out: ${esc(j.left_out)}.` : ""} Deleted automatically in ${j.expires_in} min.</p>
+    <p class="muted small">${j.pages ?? 0} pages, ${j.seconds ?? 0}s.${j.left_out ? ` Pages left out: ${esc(j.left_out)}.` : ""} Deleted automatically in ${j.expires_in} min.</p>
     <details><summary>Checks by type</summary><div class="table"><table>
       <thead><tr><th>Code</th><th>Check</th><th>Agree</th><th>Exceptions</th><th>Review</th></tr></thead><tbody>${byCheck}</tbody></table></div></details>
     ${items ? `<details ${j.exceptions ? "open" : ""}><summary>Exceptions and items to review (${j.items.length})</summary><div class="table"><table>
@@ -171,32 +174,42 @@ function renderJob(j) {
 }
 
 async function refresh() {
-  const jobs = await api("/api/jobs");
-  const openState = {};
-  document.querySelectorAll("#jobs details").forEach((d, i) => (openState[i] = d.open));
-  $("jobs-card").hidden = !jobs.length;
-  $("jobs").innerHTML = jobs.map(renderJob).join("");
-  document.querySelectorAll("#jobs details").forEach((d, i) => { if (i in openState) d.open = openState[i]; });
-  document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
-    try { await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
-    refresh();
-  }));
-  document.querySelectorAll("[data-choose]").forEach((b) => (b.onclick = () =>
-    openModal(jobs.find((x) => x.id === b.dataset.choose))));
-  const fresh = jobs.find((x) => x.status === "choose" && !shownModal.has(x.id));
-  if (fresh && $("modal").hidden) openModal(fresh);
-  clearTimeout(polling);
-  if (jobs.some((j) => ["reading", "queued", "running"].includes(j.status))) polling = setTimeout(refresh, 2000);
-  else polling = setTimeout(refresh, 60000); // keeps the expiry countdown current
+  let busy = true;
+  try {
+    const jobs = await api("/api/jobs");
+    const openState = {};
+    document.querySelectorAll("#jobs details").forEach((d, i) => (openState[i] = d.open));
+    $("jobs-card").hidden = !jobs.length;
+    $("jobs").innerHTML = jobs.map(renderJob).join("");
+    document.querySelectorAll("#jobs details").forEach((d, i) => { if (i in openState) d.open = openState[i]; });
+    document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
+      try { await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
+      refresh();
+    }));
+    document.querySelectorAll("[data-choose]").forEach((b) => (b.onclick = () =>
+      openModal(jobs.find((x) => x.id === b.dataset.choose))));
+    const fresh = jobs.find((x) => x.status === "choose" && !shownModal.has(x.id));
+    if (fresh && $("modal").hidden) openModal(fresh);
+    busy = jobs.some((j) => ["reading", "queued", "running"].includes(j.status));
+  } catch (e) {
+    if (e.message !== "logged out") message("bad", `Could not load the results: ${e.message}`);
+  } finally {
+    clearTimeout(polling);
+    polling = setTimeout(refresh, busy ? 2000 : 60000);  // never leave the page frozen: keep polling even after an error
+  }
 }
 
 (async () => {
-  const me = await api("/api/me");
-  maxMb = me.max_mb;
-  $("who").textContent = `Logged in as ${me.user}`;
-  $("keep").textContent = me.keep_minutes;
-  const checks = await api("/api/checks");
-  $("legend").querySelector("tbody").innerHTML = checks.map((c) =>
-    `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.name)}</td><td>${esc(c.meaning)}</td></tr>`).join("");
-  refresh();
+  try {
+    const me = await api("/api/me");
+    maxMb = me.max_mb;
+    $("who").textContent = `Logged in as ${me.user}`;
+    $("keep").textContent = me.keep_minutes;
+    const checks = await api("/api/checks");
+    $("legend").querySelector("tbody").innerHTML = checks.map((c) =>
+      `<tr><td><span class="code">${esc(c.code)}</span></td><td>${esc(c.name)}</td><td>${esc(c.meaning)}</td></tr>`).join("");
+  } catch (e) {
+    if (e.message !== "logged out") message("bad", e.message);
+  }
+  refresh();   // show any results already waiting, even if the legend above failed to load
 })();

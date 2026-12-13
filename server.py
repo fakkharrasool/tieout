@@ -40,6 +40,8 @@ ROOT = Path(tempfile.gettempdir()) / "tieout_jobs"
 shutil.rmtree(ROOT, ignore_errors=True)  # anything left from before a restart is deleted
 ROOT.mkdir(parents=True, exist_ok=True)
 STATIC = Path(__file__).parent / "web"
+# Stamped into the page as ?v=... so a browser never runs yesterday's app.js against today's server.
+STAMP = str(int(max(f.stat().st_mtime for f in STATIC.glob("*.*"))))
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SESSION_SECRET") or secrets.token_hex(32),
@@ -190,7 +192,8 @@ def process(job_id):
 @app.get("/", response_class=HTMLResponse)
 def home(request: Request):
     page = "app.html" if request.session.get("user") in users() else "login.html"
-    return (STATIC / page).read_text().replace("{{APP}}", APP_NAME)
+    html = (STATIC / page).read_text().replace("{{APP}}", APP_NAME).replace("{{V}}", STAMP)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/privacy", response_class=HTMLResponse)
@@ -203,7 +206,7 @@ def static(name: str):
     f = STATIC / Path(name).name
     if not f.exists() or f.suffix not in (".css", ".js", ".svg"):
         raise HTTPException(404)
-    return FileResponse(f)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})   # revalidate, so a reload always picks up a fix
 
 
 @app.get("/login")
