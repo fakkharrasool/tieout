@@ -5,6 +5,11 @@ Settings (environment variables):
   TIEOUT_USERS    "firm1:password1,firm2:password2"   (required in production; without it: demo / demo)
   SESSION_SECRET  any long random string               (required in production; keeps logins signed)
   KEEP_MINUTES    how long results stay downloadable  (default 30, then files are deleted)
+  MAX_OCR_PAGES   most pages of a scan / print-to-PDF copy that TieOut will read with OCR (default 30)
+
+Any PDF can be uploaded: a normal text PDF is read directly, a scanned PDF and a "print to PDF" copy
+(where the text is drawn as outlines) are read with OCR. Pages OCR cannot read reliably are reported to
+the user instead of being passed off as clean.
 
 Privacy: uploads and outputs live only in a temporary folder per job and are deleted when the download
 window expires, when the user clicks "Delete now", or when the server restarts. Nothing is written to a
@@ -23,13 +28,13 @@ from pathlib import Path
 import pdfplumber
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 import tieout
 
 APP_NAME = "TieOut"
 MAX_MB = 25
+MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "30"))
 KEEP = int(os.environ.get("KEEP_MINUTES", "30")) * 60
 ROOT = Path(tempfile.gettempdir()) / "tieout_jobs"
 shutil.rmtree(ROOT, ignore_errors=True)  # anything left from before a restart is deleted
@@ -77,11 +82,35 @@ def sweeper():
     while True:
         time.sleep(60)
         for jid, job in list(JOBS.items()):
-            if time.time() - job["created"] > KEEP and job["status"] in ("done", "failed", "choose"):
+            if time.time() - job["created"] > KEEP and job["status"] in ("done", "failed", "choose", "reading"):
                 delete_job(jid)
 
 
 threading.Thread(target=sweeper, daemon=True).start()
+
+
+def prepare(job_id):
+    """Read the parts of the PDF in the background so a big upload never holds up the browser."""
+    job = JOBS.get(job_id)
+    if not job:
+        return
+    with ENGINE:
+        if job_id not in JOBS:
+            return                                             # deleted while it was waiting
+        d = Path(job["dir"])
+        tieout.PROGRESS = lambda stage, done, total: job.update(stage=stage, stage_done=done, stage_total=total)
+        try:
+            sections = tieout.scan_sections(str(d / "current.pdf"))
+            stats = dict(getattr(tieout.scan_sections, "stats", {}) or {})
+        except Exception:  # noqa: BLE001 - a PDF pdfplumber cannot open
+            job.update(status="failed", stage=None,
+                       error="This PDF could not be read. It may be damaged or password protected.")
+            return
+        finally:
+            tieout.PROGRESS = None
+        job.update(status="choose", sections=sections, stage=None, stage_done=None, stage_total=None,
+                   pages=sections[-1]["pages"][1] if sections else stats.get("pages", 0),
+                   text_pages=stats.get("text"))
 
 
 def process(job_id):
@@ -94,14 +123,34 @@ def process(job_id):
         if job_id not in JOBS:
             return
         job["status"], job["started"] = "running", time.time()
+        job.update(stage="read", stage_done=0, stage_total=job.get("pages") or 0)
         d = Path(job["dir"])
         cur, pri = d / "current.pdf", (d / "prior.pdf" if (d / "prior.pdf").exists() else None)
+        tieout.PROGRESS = lambda stage, done, total: job.update(stage=stage, stage_done=done, stage_total=total)
         try:
             with pdfplumber.open(cur) as pdf:
                 job["pages"] = len(pdf.pages)
+            selected = job["pages"] - len(job.get("skip") or ())
+            if job.get("text_pages") == 0 and selected > MAX_OCR_PAGES:
+                job.update(status="failed", stage=None, error=(
+                    f"This PDF has no text layer - it is a scan or a print-to-PDF copy - and {selected} pages would "
+                    f"have to be read with OCR. TieOut reads up to {MAX_OCR_PAGES} such pages at a time: tick fewer "
+                    f"parts above, split the file, or upload the original PDF."))
+                print(f"too many scanned pages firm={job['user']} pages={job['pages']}", flush=True)
+                return
             results, _ = tieout.run(str(cur), str(pri) if pri else None, skip=job.get("skip"))
             ocr = sorted(p + 1 for p in getattr(tieout.read_pdf, "ocr_pages", set()))
+            bad = sorted(p + 1 for p in getattr(tieout.read_pdf, "unreadable", set()))
             was_marked = bool(getattr(tieout.read_pdf, "legend_pages", set()))
+            if not results:                           # never pass a blank run off as "no exceptions"
+                job.update(status="failed", stage=None, error=(
+                    "TieOut could not read any figures it could check in this file - it looks like a scan or a "
+                    "print-to-PDF copy that OCR could not make sense of. Upload a clearer copy or the original PDF."
+                    if bad else
+                    "TieOut found no figures to check in this file. Check that the financial statements are in the "
+                    "parts you ticked, or upload the original PDF."))
+                print(f"no figures firm={job['user']} pages={job['pages']} unreadable={bad}", flush=True)
+                return
             tieout.write_excel(results, d / "report.xlsx", job["name"])
             tieout.write_marked_pdf(str(cur), results, d / "tickmarked.pdf", job["name"])
             for f in ("current.pdf", "prior.pdf"):   # the uploads are not needed any more
@@ -111,8 +160,14 @@ def process(job_id):
                 c = by_check.setdefault(r.check, [0, 0, 0])
                 c[0 if r.ok else 1 if r.ok is False else 2] += 1
             codes = {name: code for name, code, *_ in tieout.CHECKS}
+            warning = None
+            if bad:
+                warning = (f"{len(bad)} page{'s' if len(bad) > 1 else ''} could not be read reliably "
+                           f"({ranges(bad)}). Those pages were left out of the checks - check them by hand, or "
+                           f"upload a clearer scan.")
             job.update(
                 status="done", seconds=round(time.time() - job["started"]), ocr_pages=ocr, was_marked=was_marked,
+                unreadable_pages=bad, warning=warning, stage=None, stage_done=None, stage_total=None,
                 checks=len(results), agree=sum(r.ok is True for r in results),
                 exceptions=sum(r.ok is False for r in results), review=sum(r.ok is None for r in results),
                 by_check=[dict(check=k, code=codes.get(k, ""), agree=v[0], exceptions=v[1], review=v[2])
@@ -122,10 +177,12 @@ def process(job_id):
                             expected=tieout.fmt(r.expected), comment=r.detail)
                        for r in results if r.ok is not True])
             print(f"run firm={job['user']} pages={job['pages']} checks={job['checks']} "
-                  f"exceptions={job['exceptions']} seconds={job['seconds']}", flush=True)
+                  f"exceptions={job['exceptions']} unreadable={len(bad)} seconds={job['seconds']}", flush=True)
         except Exception as e:  # noqa: BLE001 - report any engine failure to the user
-            job.update(status="failed", error=f"Could not process this file ({type(e).__name__}: {e}).")
+            job.update(status="failed", stage=None, error=f"Could not process this file ({type(e).__name__}: {e}).")
             print(f"failed firm={job['user']} error={type(e).__name__}", flush=True)
+        finally:
+            tieout.PROGRESS = None
 
 
 # ---------- pages ----------
@@ -195,7 +252,7 @@ async def save(upload: UploadFile, path: Path):
 @app.post("/api/jobs")
 async def create_job(request: Request, current: UploadFile = File(...), prior: UploadFile | None = File(None)):
     user = current_user(request)
-    if sum(1 for j in JOBS.values() if j["user"] == user and j["status"] in ("queued", "running")) >= 2:
+    if sum(1 for j in JOBS.values() if j["user"] == user and j["status"] in ("queued", "running", "reading")) >= 2:
         raise HTTPException(429, "You already have files running - wait for them to finish.")
     job_id = uuid.uuid4().hex
     d = ROOT / job_id
@@ -207,15 +264,11 @@ async def create_job(request: Request, current: UploadFile = File(...), prior: U
     except HTTPException:
         shutil.rmtree(d, ignore_errors=True)
         raise
-    try:
-        sections = await run_in_threadpool(tieout.scan_sections, str(d / "current.pdf"))
-    except Exception:  # noqa: BLE001 - a PDF pdfplumber cannot open
-        shutil.rmtree(d, ignore_errors=True)
-        raise HTTPException(400, "This PDF could not be read.")
-    JOBS[job_id] = dict(user=user, status="choose", created=time.time(), dir=str(d),
+    JOBS[job_id] = dict(user=user, status="reading", created=time.time(), dir=str(d), stage="scan",
                         name=Path(current.filename or "statements.pdf").name,
                         prior_name=Path(prior.filename).name if prior is not None and prior.filename else None,
-                        sections=sections, pages=sections[-1]["pages"][1] if sections else 0)
+                        sections=[], pages=0)
+    threading.Thread(target=prepare, args=(job_id,), daemon=True).start()   # the list of parts appears when ready
     return {"id": job_id}
 
 
@@ -257,13 +310,13 @@ def list_jobs(request: Request):
 
 
 def job_view(jid, job):
-    out = {k: v for k, v in job.items() if k not in ("dir", "user", "skip")}
+    out = {k: v for k, v in job.items() if k not in ("dir", "user", "skip", "text_pages")}
     out["id"] = jid
     out["expires_in"] = max(0, round((job["created"] + KEEP - time.time()) / 60))
     if job["status"] == "queued":
         out["position"] = QUEUE.index(jid) + 1 if jid in QUEUE else 1
-    if job["status"] == "running":
-        out["elapsed"] = round(time.time() - job["started"])
+    if job["status"] in ("running", "reading"):
+        out["elapsed"] = round(time.time() - job.get("started", job["created"]))
     return out
 
 
@@ -288,8 +341,8 @@ def download(request: Request, job_id: str, kind: str):
 @app.delete("/api/jobs/{job_id}")
 def remove(request: Request, job_id: str):
     own_job(request, job_id)
-    if JOBS[job_id]["status"] == "running":
-        raise HTTPException(409, "This file is still running.")
+    if JOBS[job_id]["status"] in ("running", "reading"):
+        raise HTTPException(409, "This file is still being read or is running.")
     if job_id in QUEUE:
         QUEUE.remove(job_id)
     delete_job(job_id)

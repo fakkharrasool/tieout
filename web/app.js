@@ -119,9 +119,14 @@ $("modal-cancel").onclick = async () => {
   refresh();
 };
 
+const progress = (j) => (j.stage_total ? `page ${j.stage_done ?? 0} of ${j.stage_total}` : "");
+
 function renderJob(j) {
   const head = `<div class="job-head"><span class="job-name">${esc(j.name)}</span>
     <span class="muted small">${j.prior_name ? "with prior year: " + esc(j.prior_name) : "no prior-year file"}</span></div>`;
+  if (j.status === "reading")
+    return `<div class="job">${head}<p><span class="spinner"></span>Reading the PDF... ${progress(j)} ${j.elapsed}s
+      <span class="muted small">(scanned and print-to-PDF copies take longer)</span></p></div>`;
   if (j.status === "choose")
     return `<div class="job">${head}<p>Choose which parts of the PDF to check.</p>
       <div class="actions"><button class="primary" data-choose="${j.id}">Choose parts</button>
@@ -129,14 +134,15 @@ function renderJob(j) {
   if (j.status === "queued")
     return `<div class="job">${head}<p><span class="spinner"></span>Waiting - number ${j.position} in the queue.</p></div>`;
   if (j.status === "running")
-    return `<div class="job">${head}<p><span class="spinner"></span>Checking every figure... ${j.elapsed}s
+    return `<div class="job">${head}<p><span class="spinner"></span>${j.stage === "checks" ? "Checking every figure..." : "Reading the pages..."} ${progress(j)} ${j.elapsed}s
       <span class="muted small">(scanned pages take longer)</span></p></div>`;
   if (j.status === "failed")
     return `<div class="job">${head}<div class="note bad">${esc(j.error)}</div>
       <button class="link" data-del="${j.id}">Remove</button></div>`;
 
   const notes = [];
-  if (j.exceptions === 0) notes.push(`<div class="note ok">No exceptions found. Review any amber items, then spot-check the tickmarked PDF.</div>`);
+  if (j.warning) notes.push(`<div class="note warn">${esc(j.warning)}</div>`);
+  if (j.exceptions === 0 && j.checks > 0) notes.push(`<div class="note ok">No exceptions found. Review any amber items, then spot-check the tickmarked PDF.</div>`);
   if (j.ocr_pages?.length) notes.push(`<div class="note info">${j.ocr_pages.length} scanned page(s) were read with OCR (pages ${j.ocr_pages.join(", ")}). Exceptions on these pages may be misread figures - confirm them against the PDF.</div>`);
   if (j.was_marked) notes.push(`<div class="note warn">This PDF was already tickmarked by an earlier run. Upload the original PDF for a clean copy.</div>`);
 
@@ -180,7 +186,7 @@ async function refresh() {
   const fresh = jobs.find((x) => x.status === "choose" && !shownModal.has(x.id));
   if (fresh && $("modal").hidden) openModal(fresh);
   clearTimeout(polling);
-  if (jobs.some((j) => j.status === "queued" || j.status === "running")) polling = setTimeout(refresh, 2000);
+  if (jobs.some((j) => ["reading", "queued", "running"].includes(j.status))) polling = setTimeout(refresh, 2000);
   else polling = setTimeout(refresh, 60000); // keeps the expiry countdown current
 }
 

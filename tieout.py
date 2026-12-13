@@ -164,6 +164,46 @@ def has_letters(t):
 
 OCR_DPI = 300
 
+PROGRESS = None           # optional callable(stage, done, total) - the web app shows it while a job runs
+
+
+def _progress(stage, done, total):
+    fn = PROGRESS
+    if fn is not None:
+        try:
+            fn(stage, done, total)
+        except Exception:                       # progress must never break a run
+            pass
+
+
+def text_layer_chars(doc, pno):
+    """How many characters pdfium can pull from a page's text layer. 0 means there is no text to search:
+    a scanned page, or a report printed to PDF with its text drawn as outlines. None if it cannot tell."""
+    try:
+        tp = doc[pno].get_textpage()
+    except Exception:
+        return None
+    try:
+        return tp.count_chars()
+    finally:
+        try:
+            tp.close()
+        except Exception:
+            pass
+
+
+def ocr_readable(words, ink):
+    """A page that has ink on it should come back from OCR as words, not noise. Blank pages are fine."""
+    if ink < 0.004:
+        return True                                   # nothing on the page to read
+    texts = [w["text"] for w in words]
+    chars = sum(len(t) for t in texts)
+    if chars == 0:
+        return False
+    real_words = sum(1 for t in texts if sum(c.isalpha() for c in t) >= 3)
+    letters = sum(c.isalpha() for c in "".join(texts))
+    return real_words >= 6 and letters >= 0.3 * chars
+
 
 def clean_token(t):
     t = t.strip("|—–_[]{}")
@@ -204,13 +244,16 @@ def table_skew(words):
     return round(angle, 2) if 0.3 <= abs(angle) <= 6 else 0.0
 
 
-def ocr_page(doc, pno, f=1.0):
+def ocr_page(doc, pno, f=1.0, stats_out=None):
     """Read a scanned page with Tesseract; return words in PDF points, like pdfplumber's. f scales an
-    oversized page (a scan saved with one point per pixel) to A4 units."""
+    oversized page (a scan saved with one point per pixel) to A4 units. stats_out (optional) records how
+    much ink the page carries, so a page that comes back as noise can be told from a blank one."""
     page = doc[pno]
     l, b, r, t = page.get_mediabox()
     page.set_cropbox(l, b, r, t)                                # read the whole page, not just the visible crop
     img = page.render(scale=OCR_DPI / 72 * f).to_pil().convert("L")
+    if stats_out is not None:
+        stats_out[pno] = {"ink": sum(img.histogram()[:110]) / max(1, img.width * img.height)}
 
     def read(im):
         d = pytesseract.image_to_data(im, config="--psm 6", output_type=pytesseract.Output.DICT)
@@ -532,7 +575,7 @@ def join_split_numbers(ws):
 
 
 def read_pdf(path, skip=None):
-    pages_words, ocr_pages = [], set()
+    pages_words, ocr_pages, unreadable, ocr_stats = [], set(), set(), {}
     with pdfplumber.open(path) as pdf:
         heights = [float(p.height) for p in pdf.pages]
         doc = pdfium.PdfDocument(path) if HAVE_OCR else None
@@ -541,10 +584,11 @@ def read_pdf(path, skip=None):
         read_pdf.page_rotation = {}
         skip = set(skip or ())
         for pno, p in enumerate(pdf.pages):
+            _progress("read", pno + 1, len(pdf.pages))
             if pno in skip:
                 pages_words.append([])                    # left out by the user: no checks, no marks
                 continue
-            no_text = doc is not None and doc[pno].get_textpage().count_chars() == 0
+            no_text = doc is not None and text_layer_chars(doc, pno) == 0
             ws = [] if no_text else [w for w in without_overlapping_spaces(p).extract_words(extra_attrs=["fontname", "size"])
                                      if w.get("upright", True) and w.get("size", 9) > 5.2]
             if "tie-out - legend and summary" in " ".join(w["text"] for w in ws[:12]) or read_pdf.legend_pages:
@@ -557,14 +601,21 @@ def read_pdf(path, skip=None):
             f = 595.0 / float(p.width) if float(p.width) > 1500 else 1.0   # a scan saved at 1 pt per pixel
             read_pdf.page_scale[pno] = f
             if no_text or doc is not None and needs_ocr(p, ws):    # no text layer: a scan, or text drawn as shapes
-                ws = align_labels(ocr_page(doc, pno, f))
+                ws = align_labels(ocr_page(doc, pno, f, stats_out=ocr_stats))
                 ocr_pages.add(pno)
+                if not ocr_readable(ws, ocr_stats.get(pno, {}).get("ink", 1.0)):
+                    unreadable.add(pno)                # ink on the page, but OCR could not make words of it
+                    ws = []
+                    pages_words.append(ws)
+                    continue
             elif f != 1.0:
                 ws = [dict(w, x0=w["x0"] * f, x1=w["x1"] * f, top=w["top"] * f, bottom=w["bottom"] * f) for w in ws]
             pages_words.append(ws)
         widths = [float(p.width) * read_pdf.page_scale.get(i, 1.0) for i, p in enumerate(pdf.pages)]
     read_pdf.spill = merge_spilled_pages(pages_words, widths, ocr_pages)
     read_pdf.ocr_pages = ocr_pages
+    read_pdf.ocr_stats = ocr_stats
+    read_pdf.unreadable = unreadable
     read_pdf.page_words = pages_words
     read_pdf.page_ctx = {}
     # reports without a "Notes to the financial statements" heading: statements and notes are numbered sections
@@ -2094,11 +2145,15 @@ def scan_sections(path):
     Returns [{"label", "scope", "kind", "pages": [first, last] (1-based), "check": default tick}]."""
     kinds = []
     doc = pdfium.PdfDocument(path) if HAVE_OCR else None
+    pages, text_pages = 0, 0
     with pdfplumber.open(path) as pdf:
+        pages = len(pdf.pages)
         for pno, p in enumerate(pdf.pages):
-            if doc is not None and doc[pno].get_textpage().count_chars() == 0:     # no text layer - don't parse it (slow on outlines)
+            _progress("scan", pno + 1, pages)
+            if doc is not None and text_layer_chars(doc, pno) == 0:     # no text layer - don't parse it (slow on outlines)
                 kinds.append(("Scanned pages", "", "scan"))
                 continue
+            text_pages += 1
             ws = [w for w in p.extract_words() if w.get("upright", True)]
             rows = group_rows(ws)
             heads = [" ".join(w["text"] for w in r) for r in rows[:10]]
@@ -2151,11 +2206,13 @@ def scan_sections(path):
         if sec["kind"] == "scan":
             near = [out[j]["kind"] for j in (i - 1, i + 1) if 0 <= j < len(out)]
             sec["check"] = sec["pages"][1] - sec["pages"][0] >= 2 or any(k in ("fs", "report") for k in near)
+    scan_sections.stats = {"pages": pages or len(out), "text": text_pages}   # pages with a real text layer
     return out
 
 
 def run(current, prior=None, skip=None):
     """skip: page numbers (0-based) of the current file to leave out, e.g. the directors' report."""
+    _progress("checks", 0, 0)
     lines = read_pdf(current, skip)
     cur_spill = getattr(read_pdf, "spill", {})
     drop_memo_lines(lines)
@@ -2189,7 +2246,8 @@ def run(current, prior=None, skip=None):
     check_placeholders(results)
     if prior:
         saved = (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages, read_pdf.page_scale,
-                 read_pdf.legend_pages, getattr(read_pdf, "spill", {}), read_pdf.page_rotation)
+                 read_pdf.legend_pages, getattr(read_pdf, "spill", {}), read_pdf.page_rotation,
+                 getattr(read_pdf, "unreadable", set()), getattr(read_pdf, "ocr_stats", {}))
         cur_interim = is_interim()
         cur_text = text_comparatives()
         prior_lines = read_pdf(prior)
@@ -2201,13 +2259,17 @@ def run(current, prior=None, skip=None):
         same_period = is_interim() == cur_interim
         prior_text, prior_date = text_comparatives(), reporting_date()
         (read_pdf.page_words, read_pdf.page_ctx, read_pdf.ocr_pages, read_pdf.page_scale,
-         read_pdf.legend_pages, read_pdf.spill, read_pdf.page_rotation) = saved
+         read_pdf.legend_pages, read_pdf.spill, read_pdf.page_rotation,
+         read_pdf.unreadable, read_pdf.ocr_stats) = saved
         prior_year(lines, prior_lines, results, same_period, prior_date)
         check_text_comparatives(cur_text, prior_text, prior_date, same_period, results)
     unspill(results, cur_spill)
     ocr = getattr(read_pdf, "ocr_pages", set())
+    bad = getattr(read_pdf, "unreadable", set())
     for r in results:
-        if r.page in ocr and r.ok is not True:
+        if r.page in bad:                             # a page OCR could not make sense of: never report it as clean
+            r.detail = (r.detail + " " if r.detail else "") + "(this page could not be read reliably - check it by hand)"
+        elif r.page in ocr and r.ok is not True:
             r.detail = (r.detail + " " if r.detail else "") + "(scanned page - confirm the figure; OCR may have misread it)"
     results.sort(key=lambda r: (r.page, r.box[1] if r.box else 0))
     return results, lines

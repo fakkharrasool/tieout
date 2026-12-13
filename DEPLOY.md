@@ -15,6 +15,13 @@ Free plan: the app sleeps after 15 minutes without visits and takes about a minu
 Before real firms use it, switch the service to **Starter** ($7/month, always on) under **Settings > Instance type**.
 Later: add your own domain under **Settings > Custom domains** (e.g. app.yourbrand.pk).
 
+Speed and plans: the free plan runs on 0.1 CPU, so a big file can take a long time. A normal text PDF of about
+60 pages takes a minute or two; a scan or a "Print to PDF" copy (pages read with OCR) is several times slower
+and can run 10+ minutes. Use **Starter** or higher for scanned files. The upload itself returns immediately -
+the list of parts and the "page x of y" progress appear while the file is being read, so the browser never
+sits on a spinner. `MAX_OCR_PAGES` (environment variable, default 30) is the most pages of a single scan TieOut
+will read in one run; above that it asks for fewer parts, a split file or the original PDF.
+
 Run it on your own computer: `pip install -r requirements.txt` then `uvicorn server:app --reload`,
 open http://localhost:8000 (login demo / demo).
 

@@ -44,6 +44,11 @@ deleted after 30 minutes. Deployment steps are in DEPLOY.md (Render). `app.py` i
 ## Scanned pages and unusual layouts (v0.4)
 - Scanned (image) pages are read with OCR (Tesseract). The portal and report list which pages were OCR'd;
   exceptions on those pages say the figure may have been misread.
+- Pages with **no text layer at all** are also OCR'd: a scan saved as a PDF, or a report saved with
+  **"Print to PDF"** (where the text is drawn as outlines). pdfium checks each page in a fraction of a second,
+  so these pages are read as pictures instead of being passed over as blank.
+- A page OCR cannot make sense of (blurred, dark, blank-looking) is flagged: those pages are listed to the
+  user and left out of the checks, instead of the report pretending there was nothing to disagree.
 - Statements printed side by side (liabilities left, assets right) are split and read as two panels.
 - Space characters overlapping digits in some PDFs are removed, so numbers are not split.
 - In the statement of changes in equity, a sub-total column (owners' equity before non-controlling
@@ -91,7 +96,9 @@ last sub-heading, the lines since the last total, the whole section, a running t
 lines or totals, or earlier section totals plus the current section. "Less:" lines and groups are subtracted.
 
 ## Current limits (next steps)
-- Text PDFs only. Scanned PDFs need OCR.
+- Any PDF can be uploaded: text, scanned, or saved with "Print to PDF". Pages without a text layer are read with
+  OCR, so the host needs Tesseract (`packages.txt` / the Dockerfile install it). A scan is much slower than a
+  text PDF - about 2 seconds a page on a normal machine, so prefer the original file when it exists.
 - Statement of changes in equity: rows are cross-cast, columns are not yet cast down.
 - Share-count columns in the share capital note are ignored (rupee columns are checked).
 - Prior-year check needs last year's report. For FFC that is the December 2025 annual report.
