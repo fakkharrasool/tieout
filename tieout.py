@@ -1362,6 +1362,29 @@ def note_ties(lines, results):
                                   f"Agrees to note {n}, page {found[0].page + 1}" if ok
                                   else f"Figure not found in note {n}"))
 
+        # SFP line vs the note's closing balance, column by column: only for a two-column SFP line and a
+        # two-column note printed current year first (the note's opening figure for column 1 agrees to the
+        # face figure for column 2), with exactly one closing row. Exceptions only; the tie above stays.
+        if ln.statement != "Statement of financial position" or len(ln.values) != 2 or not note_lines:
+            continue
+        note_cols = sorted({k for nl in note_lines for k in nl.values})
+        if len(note_cols) != len(ln.values):
+            continue
+        opening = next((nl for nl in note_lines
+                        if nl.label.strip().lower().startswith("opening") and note_cols[0] in nl.values), None)
+        closing = [nl for nl in note_lines if nl.values and
+                   (nl.is_total or nl.label.strip().lower().startswith(("closing", "balance as at")))]
+        face_cols = sorted(ln.values)
+        if (opening is None or len(closing) != 1 or
+                abs(abs(opening.values[note_cols[0]]) - abs(ln.values[face_cols[1]])) > TOL):
+            continue
+        for fc, nc in zip(face_cols, note_cols):
+            if nc in closing[0].values and abs(abs(closing[0].values[nc]) - abs(ln.values[fc])) > TOL:
+                results.append(Result("Note tie", f"{ln.scope} - Note {n}", f"{closing[0].label} (Note {n})",
+                                      col_name(fc), closing[0].values[nc], ln.values[fc], False,
+                                      closing[0].page, closing[0].boxes.get(nc),
+                                      f"Closing balance does not agree to the financial position ({ln.label})"))
+
 
 def norm(label):
     return re.sub(r"[^a-z ]", "", label.lower()).strip()
