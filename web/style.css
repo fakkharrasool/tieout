@@ -87,3 +87,19 @@ label.drop { font-weight: 400; }
   width: 100%; margin: 0; text-align: center; }
 .sec.off .sec-name { color: var(--muted); }
 .sec-kind { font-size: 11px; color: var(--muted); display: block; }
+
+.review { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
+.review-page { margin-top: 12px; }
+.review-page-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.review-page-head h3 { font-size: 15px; margin: 0; }
+.finding { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 8px 0; display: grid; gap: 6px; }
+.finding-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.finding-figs { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.finding-actions { align-items: center; }
+.finding-actions button { padding: 5px 11px; font-size: 13px; }
+textarea { font: inherit; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
+  resize: vertical; min-height: 38px; }
+.pill.dec-accept { background: #eaf6ee; color: var(--ok); }
+.pill.dec-discrepancy { background: #fbeceb; color: var(--bad); }
+.pill.dec-open { background: #eef4fb; color: #2c5d8f; }
+.pill.dec-none { background: var(--bg); color: var(--muted); }

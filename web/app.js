@@ -2,6 +2,8 @@ const $ = (id) => document.getElementById(id);
 const files = { current: null, prior: null };
 let maxMb = 25;
 let polling = null;
+const reviews = {};   // job id -> {loading}, {findings} or {error}
+const drafts = {};    // "jobId/findingId" -> comment being typed (kept across the 60s refresh)
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -169,6 +171,7 @@ function renderJob(j) {
       <a class="btn" href="/api/jobs/${j.id}/xlsx">Excel report</a>
       <button class="link" data-del="${j.id}">Delete now</button>
     </div>
+    <div class="review"><h2>Review</h2><div data-rev="${j.id}">${reviewHTML(j.id)}</div></div>
     <p class="muted small">${j.pages ?? 0} pages, ${j.seconds ?? 0}s.${j.left_out ? ` Pages left out: ${esc(j.left_out)}.` : ""} Deleted automatically in ${j.expires_in} min.</p>
     <details><summary>Checks by type</summary><div class="table"><table>
       <thead><tr><th>Code</th><th>Check</th><th>Agree</th><th>Exceptions</th><th>Review</th></tr></thead><tbody>${byCheck}</tbody></table></div></details>
@@ -178,15 +181,137 @@ function renderJob(j) {
   </div>`;
 }
 
+const decisionText = { none: "No decision yet", accept: "Accepted", discrepancy: "Marked as discrepancy", open: "Left open" };
+
+function reviewItem(jid, f) {
+  const key = `${jid}/${f.id}`;
+  const dec = f.decision || "none";
+  const status = f.status === "exception" ? "Exception" : "Review";
+  const comment = key in drafts ? drafts[key] : (f.comment || "");
+  const btn = (value, text) => `<button class="${dec === value ? "primary" : ""}" data-job="${esc(jid)}" data-fid="${esc(f.id)}" data-dec="${value}">${text}</button>`;
+  return `<div class="finding">
+    <div class="finding-head"><span class="pill ${status}">${status}</span><b>${esc(f.line)}</b>
+      <span class="muted small">page ${f.page}${f.column ? ` - ${esc(f.column)}` : ""}${f.check ? ` - ${esc(f.check)}` : ""}</span></div>
+    <div class="finding-figs"><span class="muted small">Shown</span><b>${esc(f.shown)}</b>
+      <span class="muted small">Expected</span><b>${esc(f.expected)}</b></div>
+    ${f.message ? `<div class="muted small">${esc(f.message)}</div>` : ""}
+    <div class="actions finding-actions">${btn("accept", "Accept")}${btn("discrepancy", "Mark as discrepancy")}${btn("open", "Leave open")}
+      <span class="pill dec-${dec}">${decisionText[dec] || decisionText.none}</span></div>
+    ${f.decided_by && dec !== "none" ? `<div class="muted small">Saved by ${esc(f.decided_by)} on ${esc(f.decided_date)} ${esc(f.decided_time)}</div>` : ""}
+    <textarea data-job="${esc(jid)}" data-fid="${esc(f.id)}" rows="2" placeholder="Comment (optional)">${esc(comment)}</textarea>
+  </div>`;
+}
+
+function reviewHTML(jid) {
+  const rv = reviews[jid];
+  if (!rv || rv.loading) return `<p class="muted small"><span class="spinner"></span>Loading review items...</p>`;
+  if (rv.error) return `<div class="note bad">${esc(rv.error)}</div>`;
+  const items = (rv.findings || []).filter((f) => f.status !== "agree");
+  if (!items.length) return `<p class="muted">No exceptions or items to review.</p>`;
+  const pages = [...new Set(items.map((f) => f.page))].sort((a, b) => a - b);
+  return pages.map((p) => {
+    const rows = items.filter((f) => f.page === p);
+    return `<div class="review-page"><div class="review-page-head">
+      <h3>Page ${p} <span class="muted small">(${rows.length} item${rows.length > 1 ? "s" : ""})</span></h3>
+      <button class="link" data-acceptall="${p}" data-job="${esc(jid)}">Accept all on this page</button></div>
+      ${rows.map((f) => reviewItem(jid, f)).join("")}</div>`;
+  }).join("");
+}
+
+function showReview(jid) {
+  const box = document.querySelector(`[data-rev="${jid}"]`);
+  if (box) box.innerHTML = reviewHTML(jid);
+}
+
+async function loadReview(jid) {
+  try {
+    const findings = await api(`/api/jobs/${jid}/findings`);
+    reviews[jid] = { findings };
+    for (const f of findings) { const k = `${jid}/${f.id}`; if (!(k in drafts)) drafts[k] = f.comment || ""; }
+  } catch (e) {
+    if (e.message === "logged out") return;
+    reviews[jid] = { error: e.message };
+  }
+  showReview(jid);
+}
+
+function mergeSaved(f, rec) {
+  Object.assign(f, { decision: rec.decision, comment: rec.comment, decided_by: rec.reviewer,
+                     decided_date: rec.date, decided_time: rec.time });
+}
+
+async function saveDecision(jid, fid, decision) {
+  const f = reviews[jid]?.findings?.find((x) => x.id === fid);
+  if (!f) return;
+  const key = `${jid}/${fid}`;
+  const comment = key in drafts ? drafts[key] : (f.comment || "");
+  try {
+    const rec = await api(`/api/jobs/${encodeURIComponent(jid)}/findings/${encodeURIComponent(fid)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment }),
+    });
+    mergeSaved(f, rec);
+    drafts[key] = rec.comment;
+  } catch (e) {
+    if (e.message !== "logged out") alert(e.message);
+  }
+}
+
+async function acceptPage(jid, page) {   // a finding already marked as a discrepancy is never overwritten
+  const skip = ["accept", "discrepancy"];
+  for (const f of (reviews[jid]?.findings || []).filter((x) => x.status !== "agree" && x.page === page
+       && !skip.includes(x.decision || "none")))
+    await saveDecision(jid, f.id, "accept");
+  showReview(jid);
+}
+
+async function saveComment(jid, fid, text) {
+  const f = reviews[jid]?.findings?.find((x) => x.id === fid);
+  if (!f || (f.comment || "") === text) return;      // nothing new to save
+  try {
+    const rec = await api(`/api/jobs/${encodeURIComponent(jid)}/findings/${encodeURIComponent(fid)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: f.decision || "none", comment: text }),
+    });
+    mergeSaved(f, rec);
+    drafts[`${jid}/${fid}`] = rec.comment;
+  } catch (e) {
+    if (e.message !== "logged out") alert(e.message);
+  }
+}
+
+$("jobs").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dec]");
+  if (b) { saveDecision(b.dataset.job, b.dataset.fid, b.dataset.dec).then(() => showReview(b.dataset.job)); return; }
+  const all = e.target.closest("[data-acceptall]");
+  if (all) acceptPage(all.dataset.job, +all.dataset.acceptall);
+});
+$("jobs").addEventListener("input", (e) => {
+  const t = e.target.closest("textarea[data-fid]");
+  if (t) drafts[`${t.dataset.job}/${t.dataset.fid}`] = t.value;
+});
+$("jobs").addEventListener("change", (e) => {
+  const t = e.target.closest("textarea[data-fid]");
+  if (t) saveComment(t.dataset.job, t.dataset.fid, t.value);
+});
+
 async function refresh() {
   let busy = true;
   try {
     const jobs = await api("/api/jobs");
+    // never wipe a comment box the reviewer is typing in: leave the page alone and poll again
+    if (document.activeElement?.matches?.("#jobs textarea")) {
+      busy = jobs.some((j) => ["reading", "queued", "running", "cancelling"].includes(j.status));
+      return;
+    }
     const openState = {};
     document.querySelectorAll("#jobs details").forEach((d, i) => (openState[i] = d.open));
     $("jobs-card").hidden = !jobs.length;
+    for (const id of Object.keys(reviews)) if (!jobs.some((j) => j.id === id)) delete reviews[id];
+    const load = jobs.filter((j) => j.status === "done" && !reviews[j.id]);
+    load.forEach((j) => { reviews[j.id] = { loading: true }; });
     $("jobs").innerHTML = jobs.map(renderJob).join("");
     document.querySelectorAll("#jobs details").forEach((d, i) => { if (i in openState) d.open = openState[i]; });
+    load.forEach((j) => loadReview(j.id));
     document.querySelectorAll("[data-del]").forEach((b) => (b.onclick = async () => {
       try { await api(`/api/jobs/${b.dataset.del}`, { method: "DELETE" }); } catch (e) { alert(e.message); }
       refresh();

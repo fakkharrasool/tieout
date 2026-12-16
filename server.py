@@ -6,16 +6,23 @@ Settings (environment variables):
   SESSION_SECRET  any long random string               (required in production; keeps logins signed)
   KEEP_MINUTES    how long results stay downloadable  (default 30, then files are deleted)
   MAX_OCR_PAGES   most pages of a scan / print-to-PDF copy that TieOut will read with OCR (default 30)
+  FEEDBACK_DIR    where reviewer decisions and comments are kept (default feedback/ inside the repo);
+                  not deleted with the job, but lost if the server restarts without a persistent disk
 
 Any PDF can be uploaded: a normal text PDF is read directly, a scanned PDF and a "print to PDF" copy
 (where the text is drawn as outlines) are read with OCR. Pages OCR cannot read reliably are reported to
 the user instead of being passed off as clean.
 
 Privacy: uploads and outputs live only in a temporary folder per job and are deleted when the download
-window expires, when the user clicks "Delete now", or when the server restarts. Nothing is written to a
-database. The log line per run holds firm, page count and check counts - never file names or figures.
+window expires, when the user clicks "Delete now", or when the server restarts. Reviewer decisions and
+comments are the exception: they are saved in FEEDBACK_DIR/decisions.json with the firm login, date and time
+and are not deleted with the job, but they are not promised to last - if the server restarts they can be
+lost (on a hosting plan with a temporary disk the file is wiped), so reviewers should keep their own copy.
+Nothing is written to a database. The log line per run holds firm, page count and check counts - never file
+names or figures.
 """
 import hmac
+import json
 import os
 import secrets
 import shutil
@@ -23,6 +30,7 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import pdfplumber
@@ -36,6 +44,10 @@ APP_NAME = "TieOut"
 MAX_MB = 25
 MAX_OCR_PAGES = int(os.environ.get("MAX_OCR_PAGES", "30"))
 KEEP = int(os.environ.get("KEEP_MINUTES", "30")) * 60
+FEEDBACK = Path(os.environ.get("FEEDBACK_DIR") or (Path(__file__).parent / "feedback"))
+DECISIONS = FEEDBACK / "decisions.json"   # not deleted with the job; lost if the server restarts without a persistent disk
+DECISIONS_LOCK = threading.Lock()
+DECISION_VALUES = ("none", "accept", "discrepancy", "open")
 ROOT = Path(tempfile.gettempdir()) / "tieout_jobs"
 shutil.rmtree(ROOT, ignore_errors=True)  # anything left from before a restart is deleted
 ROOT.mkdir(parents=True, exist_ok=True)
@@ -72,6 +84,46 @@ def own_job(request, job_id):
     if not job or job["user"] != user:
         raise HTTPException(404, "This result has expired or was deleted.")
     return job
+
+
+def load_decisions():
+    """Reviewer decisions: {job_id: {finding_id: {decision, comment, reviewer, date, time}}}."""
+    try:
+        data = json.loads(DECISIONS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_decision(job_id, finding_id, decision, comment, user):
+    """Store one decision, overwriting any earlier one for the same job and finding."""
+    now = datetime.now()
+    record = dict(decision=decision, comment=comment, reviewer=user,
+                  date=now.strftime("%Y-%m-%d"), time=now.strftime("%H:%M:%S"))
+    with DECISIONS_LOCK:
+        data = load_decisions()
+        data.setdefault(job_id, {})[finding_id] = record
+        DECISIONS.parent.mkdir(parents=True, exist_ok=True)
+        DECISIONS.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return record
+
+
+def job_findings(job_id, job):
+    """The findings saved for a finished run, each with the reviewer's saved decision merged in."""
+    try:
+        findings = json.loads((Path(job["dir"]) / "feedback" / "findings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        findings = []
+    saved = load_decisions().get(job_id, {})
+    out = []
+    for f in findings if isinstance(findings, list) else []:
+        if not isinstance(f, dict):
+            continue
+        d = saved.get(f.get("id")) or {}
+        out.append(dict(f, decision=d.get("decision") if d.get("decision") in DECISION_VALUES else "none",
+                        comment=d.get("comment", ""), decided_by=d.get("reviewer"),
+                        decided_date=d.get("date"), decided_time=d.get("time")))
+    return out
 
 
 def delete_job(job_id):
@@ -188,6 +240,11 @@ def process(job_id):
                 return
             tieout.write_excel(results, d / "report.xlsx", job["name"])
             tieout.write_marked_pdf(str(cur), results, d / "tickmarked.pdf", job["name"])
+            try:                                      # a copy for the review screen, inside the job folder
+                tieout.save_findings(job["dir"], tieout.findings_from(
+                    results, getattr(tieout.read_pdf, "ocr_pages", set())))
+            except Exception as e:  # noqa: BLE001 - a missing findings copy must not fail the run
+                print(f"findings not saved firm={job['user']} error={type(e).__name__}", flush=True)
             for f in ("current.pdf", "prior.pdf"):   # the uploads are not needed any more
                 (d / f).unlink(missing_ok=True)
             by_check = {}
@@ -368,6 +425,32 @@ def job_view(jid, job):
 @app.get("/api/jobs/{job_id}")
 def get_job(request: Request, job_id: str):
     return job_view(job_id, own_job(request, job_id))
+
+
+@app.get("/api/jobs/{job_id}/findings")
+def get_findings(request: Request, job_id: str):
+    """Every finding of a finished run, with the reviewer's saved decision merged in.
+    Declared before /api/jobs/{job_id}/{kind}, which would otherwise take 'findings' for a download kind."""
+    job = own_job(request, job_id)
+    if job["status"] != "done":
+        raise HTTPException(409, "The findings are ready when the run has finished.")
+    return job_findings(job_id, job)
+
+
+@app.post("/api/jobs/{job_id}/findings/{finding_id}")
+async def set_decision(request: Request, job_id: str, finding_id: str):
+    """Save (or overwrite) the reviewer's decision on one finding of a finished run."""
+    job = own_job(request, job_id)
+    if job["status"] != "done":
+        raise HTTPException(409, "The findings are ready when the run has finished.")
+    body = await request.json()
+    decision = str((body or {}).get("decision") or "none").strip().lower()
+    if decision not in DECISION_VALUES:
+        raise HTTPException(400, "Decision must be none, accept, discrepancy or open.")
+    comment = str((body or {}).get("comment") or "").strip()[:2000]
+    if finding_id not in {f.get("id") for f in job_findings(job_id, job)}:
+        raise HTTPException(404, "This finding is not part of this run.")
+    return dict(id=finding_id, **save_decision(job_id, finding_id, decision, comment, job["user"]))
 
 
 @app.get("/api/jobs/{job_id}/{kind}")
