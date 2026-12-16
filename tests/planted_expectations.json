@@ -1,0 +1,60 @@
+[
+  {
+    "id": "1-note16-closing-vs-sfp-associate",
+    "should_flag": true,
+    "page": 8,
+    "line": "Closing carrying amount",
+    "column": 2,
+    "expected_status": "exception",
+    "note": "2025 closing carrying amount 3,080,000 on Note 16 does not agree to the 2025 comparative 3,050,000 on the SFP (page 2). 2026 SFP figure 3,400,000 is correct for the 2026 column."
+  },
+  {
+    "id": "2-note5-reserves-vs-equity-statement",
+    "should_flag": true,
+    "page": 5,
+    "line": "Balance as at June 30, 2026",
+    "expected_status": "exception",
+    "note": "Equity statement closing reserves (Column 2) is 7,210,000 but Note 5 total reserves is 7,250,000 (as is Reserves on the SFP) - 40,000 out, so the equity statement line must be an exception"
+  },
+  {
+    "id": "3a-prior-year-oci-deferred-tax",
+    "should_flag": false,
+    "page": 4,
+    "line": "Related deferred tax (charge) / credit",
+    "expected_status": "agree",
+    "note": "comparative 24,000 is the prior-year figure: FY2025 comprehensive income prints 'Related deferred tax credit 9 24,000', so the prior-year check must agree, not leave it for review"
+  },
+  {
+    "id": "3b-prior-year-oci-total",
+    "should_flag": false,
+    "page": 4,
+    "line": "Other comprehensive income for the year",
+    "expected_status": "agree",
+    "note": "comparative (26,000) is the prior-year figure: FY2025 comprehensive income prints 'Other comprehensive loss for the year (26,000)'. Only the wording differs (income vs loss); the amount ties, so it must agree, not review"
+  },
+  {
+    "id": "4-note25-total-cost-of-sales",
+    "should_flag": false,
+    "page": 10,
+    "line": "Total cost of sales",
+    "expected_status": "agree",
+    "note": "Note 25 casts: FY2026 1,950,000 + 30,150,000 - 680,000 = 31,420,000 and FY2025 1,700,000 + 27,700,000 - 700,000 = 28,700,000. Closing stores is a deduction, so the printed total is right and must agree, not be marked for review"
+  },
+  {
+    "id": "5-annexed-notes-1-to-29-selected-pack",
+    "should_flag": false,
+    "page": null,
+    "line": "The annexed notes 1 to 29",
+    "expected_status": "agree",
+    "note": "this is a selected-notes pack (notes up to 32 are printed and some of 1-29 are missing), so 'the annexed notes 1 to 29' on the face statements must not raise a note-numbering exception. page is null on purpose: the phrase repeats on pages 2-6 and none of them may flag"
+  },
+  {
+    "id": "6-note16-closing-carrying-amount-cast",
+    "should_flag": true,
+    "page": 8,
+    "line": "Closing carrying amount",
+    "column": 1,
+    "expected_status": "exception",
+    "note": "2026 roll-forward: 3,050,000 + 210,000 - 110,000 - 45,000 = 3,105,000, but the closing shows 3,400,000 on both the note and the SFP."
+  }
+]
