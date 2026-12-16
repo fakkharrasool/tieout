@@ -20,6 +20,8 @@ last total, the whole section, a running total (previous total plus lines since)
 lines, or the sum of earlier section totals. "Less:" groups are subtracted.
 """
 import argparse
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2300,6 +2302,37 @@ CODES = {name: code for name, code, _, _ in CHECKS}
 
 def status(r):
     return "Agrees" if r.ok else ("Review" if r.ok is None else "Exception")
+
+
+def findings_from(results, ocr_pages=()):
+    """Turn a run's Results into the findings a reviewer works on (one dict per check)."""
+    ocr = set(ocr_pages)
+    out, seen = [], {}
+    for r in results:
+        stmt = r.where.split(" - ", 1)[1] if " - " in r.where else r.where
+        key = f"{r.page}|{r.where}|{r.item}|{r.col}|{r.check}|{fmt(r.shown)}|{fmt(r.expected)}"
+        n = seen[key] = seen.get(key, 0) + 1
+        out.append(dict(
+            id=hashlib.sha1(key.encode()).hexdigest()[:10] + (f"-{n}" if n > 1 else ""),
+            page=r.page + 1,
+            statement=stmt,
+            line=r.item,
+            column=r.col,
+            shown=fmt(r.shown),
+            expected=fmt(r.expected),
+            check=r.check,
+            message=r.detail,
+            status="agree" if r.ok else ("review" if r.ok is None else "exception"),
+            is_ocr_page=r.page in ocr))
+    return out
+
+
+def save_findings(folder, findings):
+    """Write findings to <folder>/feedback/findings.json, so reviewer decisions can be keyed by id."""
+    dest = Path(folder) / "feedback"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "findings.json").write_text(json.dumps(findings, indent=2, ensure_ascii=False), encoding="utf-8")
+    return dest / "findings.json"
 
 
 def summary_rows(results):
